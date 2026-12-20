@@ -1,4 +1,4 @@
-frappe.ui.form.on("AI Invoice Upload", {
+frappe.ui.form.on("Invoice Upload", {
 	refresh(frm) {
 		if (frm.is_new() || !frm.doc.pdf_attachment) return;
 
@@ -22,7 +22,7 @@ frappe.ui.form.on("AI Invoice Upload", {
 					const recs = msg.records || [];
 					frappe.msgprint({
 						title: __("Invoices Created"),
-						message: __("Created {0} AI Purchase Invoice records: {1}", [recs.length, recs.join(", ")]),
+						message: __("Created {0} Extracted Invoice records: {1}", [recs.length, recs.join(", ")]),
 						indicator: "green",
 					});
 				},

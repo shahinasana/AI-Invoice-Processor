@@ -62,7 +62,7 @@ def _get_pdf_bytes_from_doc(doc):
 
 
 def _find_existing_hash_matches(pdf_hash, exclude_name=None):
-    meta = frappe.get_meta("AI Purchase Invoice")
+    meta = frappe.get_meta("Extracted Invoice")
     if not pdf_hash or not meta.has_field("pdf_hash"):
         return []
 
@@ -71,7 +71,7 @@ def _find_existing_hash_matches(pdf_hash, exclude_name=None):
         filters["name"] = ["!=", exclude_name]
 
     return frappe.get_all(
-        "AI Purchase Invoice",
+        "Extracted Invoice",
         filters=filters,
         fields=["name", "supplier_invoice_no", "duplicate_status", "creation"],
         order_by="creation asc",
@@ -79,7 +79,7 @@ def _find_existing_hash_matches(pdf_hash, exclude_name=None):
 
 
 def _populate_ai_invoice_doc(target_doc, invoice_result, pdf_hash=None, batch_id=None):
-    meta = frappe.get_meta("AI Purchase Invoice")
+    meta = frappe.get_meta("Extracted Invoice")
     inv = invoice_result.get("invoice_data") or {}
     matching = invoice_result.get("matching") or {}
     validation = invoice_result.get("validation") or {}
@@ -181,8 +181,8 @@ def process_pdf_upload(doc_name, force_reprocess=False):
 
     force_reprocess = frappe.utils.sbool(force_reprocess)
 
-    if frappe.db.exists("AI Invoice Upload", doc_name):
-        batch_doc = frappe.get_doc("AI Invoice Upload", doc_name)
+    if frappe.db.exists("Invoice Upload", doc_name):
+        batch_doc = frappe.get_doc("Invoice Upload", doc_name)
         batch_doc.check_permission("write")
 
         pdf_content = _get_pdf_bytes_from_doc(batch_doc)
@@ -190,14 +190,14 @@ def process_pdf_upload(doc_name, force_reprocess=False):
         company = _resolve_company_for_doc(batch_doc)
 
         existing_batch = frappe.db.get_value(
-            "AI Invoice Upload",
+            "Invoice Upload",
             {"pdf_hash": pdf_hash, "status": "Processed", "name": ["!=", batch_doc.name]},
             "name",
         )
         if existing_batch and not force_reprocess:
             batch_doc.db_set({"pdf_hash": pdf_hash, "status": "Duplicate"})
             existing_records = frappe.get_all(
-                "AI Purchase Invoice",
+                "Extracted Invoice",
                 filters={"upload_batch": existing_batch},
                 pluck="name",
             )
@@ -222,12 +222,12 @@ def process_pdf_upload(doc_name, force_reprocess=False):
             batch_doc.db_set("status", "Failed")
             frappe.throw(_("No invoices could be extracted from {0}.").format(batch_doc.name))
 
-        meta = frappe.get_meta("AI Purchase Invoice")
+        meta = frappe.get_meta("Extracted Invoice")
         batch_pdf = getattr(batch_doc, "pdf_attachment", None)
         created_docs = []
 
         for inv_result in invoices:
-            inv_doc = frappe.new_doc("AI Purchase Invoice")
+            inv_doc = frappe.new_doc("Extracted Invoice")
             if meta.has_field("company") and company:
                 inv_doc.company = company
             if meta.has_field("upload_batch"):
@@ -248,7 +248,7 @@ def process_pdf_upload(doc_name, force_reprocess=False):
                 try:
                     pi_res = create_purchase_invoice(inv_doc.name, allow_duplicate_override=False) or {}
                     auto_pi_name = pi_res.get("purchase_invoice") or frappe.db.get_value(
-                        "AI Purchase Invoice", inv_doc.name, "purchase_invoice"
+                        "Extracted Invoice", inv_doc.name, "purchase_invoice"
                     )
                 except Exception as exc:
                     frappe.log_error(
@@ -289,8 +289,8 @@ def process_pdf_upload(doc_name, force_reprocess=False):
             ],
         }
 
-    # Legacy fallback if called directly with an AI Purchase Invoice name
-    primary_doc = frappe.get_doc("AI Purchase Invoice", doc_name)
+    # Legacy fallback if called directly with an Extracted Invoice name
+    primary_doc = frappe.get_doc("Extracted Invoice", doc_name)
     primary_doc.check_permission("write")
 
     pdf_content = _get_pdf_bytes_from_doc(primary_doc)
@@ -322,10 +322,10 @@ def process_pdf_upload(doc_name, force_reprocess=False):
     created_docs.append(primary_doc.name)
 
     primary_pdf = getattr(primary_doc, "pdf_attachment", None)
-    meta = frappe.get_meta("AI Purchase Invoice")
+    meta = frappe.get_meta("Extracted Invoice")
 
     for inv_result in invoices[1:]:
-        sibling = frappe.new_doc("AI Purchase Invoice")
+        sibling = frappe.new_doc("Extracted Invoice")
         if meta.has_field("company") and company:
             sibling.company = company
         if meta.has_field("upload_batch") and getattr(primary_doc, "upload_batch", None):
@@ -359,7 +359,7 @@ def get_batch_siblings(doc_name):
     if not doc_name:
         return {"batch_id": None, "siblings": []}
 
-    meta = frappe.get_meta("AI Purchase Invoice")
+    meta = frappe.get_meta("Extracted Invoice")
     has_upload_batch = meta.has_field("upload_batch")
     has_batch_id = meta.has_field("batch_id")
 
@@ -372,13 +372,13 @@ def get_batch_siblings(doc_name):
     if has_batch_id:
         fields.append("batch_id")
 
-    if frappe.db.exists("AI Invoice Upload", doc_name):
+    if frappe.db.exists("Invoice Upload", doc_name):
         batch_id = doc_name
         filters = {"upload_batch": batch_id} if has_upload_batch else {"name": "__none__"}
-        rows = frappe.get_all("AI Purchase Invoice", filters=filters, fields=fields, order_by="creation asc")
+        rows = frappe.get_all("Extracted Invoice", filters=filters, fields=fields, order_by="creation asc")
         return {"batch_id": batch_id, "siblings": rows}
 
-    doc = frappe.get_doc("AI Purchase Invoice", doc_name)
+    doc = frappe.get_doc("Extracted Invoice", doc_name)
     batch_id = (getattr(doc, "upload_batch", None) if has_upload_batch else None) or (
         getattr(doc, "batch_id", None) if has_batch_id else None
     )
@@ -392,17 +392,17 @@ def get_batch_siblings(doc_name):
     else:
         return {"batch_id": batch_id, "siblings": []}
 
-    rows = frappe.get_all("AI Purchase Invoice", filters=filters, fields=fields, order_by="creation asc")
+    rows = frappe.get_all("Extracted Invoice", filters=filters, fields=fields, order_by="creation asc")
     return {"batch_id": batch_id, "siblings": rows}
 
 @frappe.whitelist()
 def get_invoice_readiness(doc_name):
     if not doc_name:
-        frappe.throw(_("AI Purchase Invoice name is required."))
+        frappe.throw(_("Extracted Invoice name is required."))
 
-    doc = frappe.get_doc("AI Purchase Invoice", doc_name)
+    doc = frappe.get_doc("Extracted Invoice", doc_name)
     doc.check_permission("read")
-    meta = frappe.get_meta("AI Purchase Invoice")
+    meta = frappe.get_meta("Extracted Invoice")
 
     blockers = []
     warnings = []
@@ -414,8 +414,8 @@ def get_invoice_readiness(doc_name):
     company = None
     if meta.has_field("company") and doc.get("company"):
         company = doc.get("company")
-    elif upload_batch and frappe.db.exists("AI Invoice Upload", upload_batch):
-        company = frappe.db.get_value("AI Invoice Upload", upload_batch, "company")
+    elif upload_batch and frappe.db.exists("Invoice Upload", upload_batch):
+        company = frappe.db.get_value("Invoice Upload", upload_batch, "company")
     if not company:
         company = frappe.defaults.get_global_default("company")
 
@@ -481,13 +481,13 @@ def get_invoice_readiness(doc_name):
 
 @frappe.whitelist()
 def get_batch_review_queue(upload_batch=None, state_filter=None):
-	meta = frappe.get_meta("AI Purchase Invoice")
+	meta = frappe.get_meta("Extracted Invoice")
 	filters = {}
 	if upload_batch and meta.has_field("upload_batch"):
 		filters["upload_batch"] = upload_batch
 
 	names = frappe.get_all(
-		"AI Purchase Invoice",
+		"Extracted Invoice",
 		filters=filters,
 		pluck="name",
 		order_by="creation desc",
@@ -514,7 +514,7 @@ def map_invoice_item(doc_name, row_name, item_code):
 	if not frappe.db.exists("Item", item_code):
 		frappe.throw(_("Item {0} does not exist.").format(item_code))
 
-	doc = frappe.get_doc("AI Purchase Invoice", doc_name)
+	doc = frappe.get_doc("Extracted Invoice", doc_name)
 	doc.check_permission("write")
 
 	target_row = next((r for r in (doc.get("items") or []) if r.name == row_name), None)
@@ -536,7 +536,7 @@ def map_invoice_item(doc_name, row_name, item_code):
 
 @frappe.whitelist()
 def _should_auto_create_draft_pi(inv_doc, inv_result):
-    meta = frappe.get_meta("AI Purchase Invoice")
+    meta = frappe.get_meta("Extracted Invoice")
     if meta.has_field("purchase_invoice") and inv_doc.get("purchase_invoice"):
         return False
     if meta.has_field("supplier") and not inv_doc.get("supplier"):
@@ -566,7 +566,7 @@ def _should_auto_create_draft_pi(inv_doc, inv_result):
 @frappe.whitelist()
 def create_purchase_invoice(doc_name, allow_duplicate_override=False):
     if not doc_name:
-        frappe.throw(_("AI Purchase Invoice name is required."))
+        frappe.throw(_("Extracted Invoice name is required."))
 
     allow_duplicate_override = frappe.utils.sbool(allow_duplicate_override)
     readiness = get_invoice_readiness(doc_name)
@@ -578,7 +578,7 @@ def create_purchase_invoice(doc_name, allow_duplicate_override=False):
         reasons = ", ".join(b["label"] for b in readiness["blockers"] if b["code"] in blocking_codes)
         frappe.throw(_("Cannot create Purchase Invoice: {0}").format(reasons))
 
-    doc = frappe.get_doc("AI Purchase Invoice", doc_name)
+    doc = frappe.get_doc("Extracted Invoice", doc_name)
     doc.check_permission("write")
 
     if doc.get("purchase_invoice"):
@@ -648,7 +648,7 @@ def create_purchase_invoice(doc_name, allow_duplicate_override=False):
     pi.calculate_taxes_and_totals()
     pi.insert()  # Draft (docstatus = 0)
 
-    if frappe.get_meta("AI Purchase Invoice").has_field("purchase_invoice"):
+    if frappe.get_meta("Extracted Invoice").has_field("purchase_invoice"):
         doc.db_set("purchase_invoice", pi.name)
 
     return {
@@ -659,7 +659,7 @@ def create_purchase_invoice(doc_name, allow_duplicate_override=False):
 
 
 def _apply_supplier_or_record_error(doc, supplier_name):
-	meta = frappe.get_meta("AI Purchase Invoice")
+	meta = frappe.get_meta("Extracted Invoice")
 	supplier_name = (supplier_name or "").strip()
 
 	resolved = None
@@ -697,7 +697,7 @@ def _apply_supplier_or_record_error(doc, supplier_name):
 def enqueue_process_pdf_upload(
     doc_name, file_url, pdf_hash=None, auto_create_draft_pi=1, allow_duplicate_override=0
 ):
-    frappe.has_permission("AI Invoice Upload", "write", doc_name, throw=True)
+    frappe.has_permission("Invoice Upload", "write", doc_name, throw=True)
     frappe.enqueue(
         "ai_invoice_processor.api.invoice.run_process_pdf_upload_job",
         queue="long",
@@ -741,7 +741,7 @@ def run_process_pdf_upload_job(
 def enqueue_process_pdf_upload(
     doc_name, file_url, pdf_hash=None, auto_create_draft_pi=1, allow_duplicate_override=0
 ):
-    frappe.has_permission("AI Invoice Upload", "write", doc_name, throw=True)
+    frappe.has_permission("Invoice Upload", "write", doc_name, throw=True)
     frappe.enqueue(
         "ai_invoice_processor.api.invoice.run_process_pdf_upload_job",
         queue="long",

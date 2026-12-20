@@ -30,7 +30,7 @@ function run_process_invoice(frm) {
 	});
 }
 
-frappe.ui.form.on("AI Purchase Invoice", {
+frappe.ui.form.on("Extracted Invoice", {
 	refresh(frm) {
 		frm.trigger("render_review_workspace");
 		frm.trigger("configure_actions");
@@ -121,7 +121,7 @@ frappe.ui.form.on("AI Purchase Invoice", {
 	},
 });
 
-frappe.ui.form.on("AI Purchase Invoice Item", {
+frappe.ui.form.on("Extracted Invoice Item", {
 	matched_item(frm, cdt, cdn) {
 		const row = locals[cdt][cdn];
 		if (row.matched_item && (!row.match_status || row.match_status === "Missing" || row.match_status === "Unmatched")) {
@@ -452,7 +452,7 @@ function render_readiness_banner(frm) {
 			}
 
 			const batch_link = data.upload_batch
-				? ` · ${__("Batch")}: <a href="/app/ai-invoice-upload/${encodeURIComponent(data.upload_batch)}"><b>${frappe.utils.escape_html(data.upload_batch)}</b></a>`
+				? ` · ${__("Batch")}: <a href="/app/invoice-upload/${encodeURIComponent(data.upload_batch)}"><b>${frappe.utils.escape_html(data.upload_batch)}</b></a>`
 				: "";
 
 			if (data.state === "ready") {

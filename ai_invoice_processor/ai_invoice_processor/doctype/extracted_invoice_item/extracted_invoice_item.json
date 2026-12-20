@@ -120,7 +120,7 @@
  "modified": "2026-12-19 12:54:55.651791",
  "modified_by": "Administrator",
  "module": "AI Invoice Processor",
- "name": "AI Purchase Invoice Item",
+ "name": "Extracted Invoice Item",
  "owner": "Administrator",
  "permissions": [],
  "row_format": "Dynamic",

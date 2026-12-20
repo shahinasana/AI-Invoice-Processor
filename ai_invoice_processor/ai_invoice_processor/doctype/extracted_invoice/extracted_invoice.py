@@ -5,5 +5,5 @@ import frappe
 from frappe.model.document import Document
 
 
-class AIPurchaseInvoice(Document):
+class ExtractedInvoice(Document):
     pass

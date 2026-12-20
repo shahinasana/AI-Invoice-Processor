@@ -37,7 +37,7 @@
  "modified": "2026-12-19 12:54:55.904534",
  "modified_by": "Administrator",
  "module": "AI Invoice Processor",
- "name": "AI Purchase Invoice Tax",
+ "name": "Extracted Invoice Tax",
  "owner": "Administrator",
  "permissions": [],
  "row_format": "Dynamic",

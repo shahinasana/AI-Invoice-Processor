@@ -19,7 +19,7 @@ def check_duplicate_invoice(
 	exclude_name=None,
 	company=None,
 ):
-	"""Check for duplicate supplier invoices across Purchase Invoice and AI Purchase Invoice.
+	"""Check for duplicate supplier invoices across Purchase Invoice and Extracted Invoice.
 
 	Returns:
 		dict: {
@@ -75,7 +75,7 @@ def check_duplicate_invoice(
 				}
 			)
 
-	# 2. Check other AI Purchase Invoices (exclude current record and failed/cancelled-like states if needed)
+	# 2. Check other Extracted Invoices (exclude current record and failed/cancelled-like states if needed)
 	aipi_filters = {"processing_status": ["!=", "Failed"]}
 	if exclude_name:
 		aipi_filters["name"] = ["!=", exclude_name]
@@ -83,7 +83,7 @@ def check_duplicate_invoice(
 		aipi_filters["supplier"] = supplier
 
 	aipi_rows = frappe.get_all(
-		"AI Purchase Invoice",
+		"Extracted Invoice",
 		filters=aipi_filters,
 		fields=[
 			"name",
@@ -99,12 +99,12 @@ def check_duplicate_invoice(
 		if norm_no and row_norm and row_norm == norm_no:
 			matches.append(
 				{
-					"doctype": "AI Purchase Invoice",
+					"doctype": "Extracted Invoice",
 					"name": row.name,
 					"bill_no": row.supplier_invoice_no,
 					"posting_date": str(row.invoice_date) if row.invoice_date else None,
 					"purchase_invoice": row.purchase_invoice,
-					"reason": "matching_ai_purchase_invoice",
+					"reason": "matching_extracted_invoice",
 				}
 			)
 

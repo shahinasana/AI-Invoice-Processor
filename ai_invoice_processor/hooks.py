@@ -21,17 +21,7 @@ app_license = "mit"
 # 	}
 # ]
 
-app_include_js = [
-    "/assets/ai_invoice_processor/js/ai_invoice_upload_dialog.js",
-]
 
-doctype_js = {
-    "AI Invoice Upload": "public/js/ai_invoice_upload.js",
-}
-
-doctype_list_js = {
-    "AI Invoice Upload": "public/js/ai_invoice_upload_list.js",
-}
 
 # Includes in <head>
 # ------------------

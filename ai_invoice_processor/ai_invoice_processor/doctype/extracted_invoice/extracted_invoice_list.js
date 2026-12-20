@@ -1,4 +1,4 @@
-frappe.listview_settings["AI Purchase Invoice"] = {
+frappe.listview_settings["Extracted Invoice"] = {
 	add_fields: ["supplier", "supplier_invoice_no", "duplicate_status", "purchase_invoice", "upload_batch"],
 
 	get_indicator(doc) {
@@ -18,7 +18,7 @@ frappe.listview_settings["AI Purchase Invoice"] = {
 		listview.page.add_action_item(__("Create Draft Purchase Invoices"), () => {
 			const selected = listview.get_checked_items();
 			if (!selected.length) {
-				frappe.msgprint(__("Select at least one AI Purchase Invoice first."));
+				frappe.msgprint(__("Select at least one Extracted Invoice first."));
 				return;
 			}
 

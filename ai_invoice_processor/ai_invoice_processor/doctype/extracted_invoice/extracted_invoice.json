@@ -134,13 +134,13 @@
    "fieldname": "items",
    "fieldtype": "Table",
    "label": "Extracted Items",
-   "options": "AI Purchase Invoice Item"
+   "options": "Extracted Invoice Item"
   },
   {
    "fieldname": "taxes",
    "fieldtype": "Table",
    "label": "Extracted Taxes",
-   "options": "AI Purchase Invoice Tax"
+   "options": "Extracted Invoice Tax"
   },
   {
    "fieldname": "review_section",
@@ -160,17 +160,17 @@
    "fieldname": "upload_batch",
    "fieldtype": "Link",
    "label": "Upload Batch",
-   "options": "AI Invoice Upload",
+   "options": "Invoice Upload",
    "read_only": 1
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-12-19 19:12:50.002737",
+ "modified": "2026-12-20 09:35:31.938031",
  "modified_by": "Administrator",
  "module": "AI Invoice Processor",
- "name": "AI Purchase Invoice",
+ "name": "Extracted Invoice",
  "naming_rule": "By \"Naming Series\" field",
  "owner": "Administrator",
  "permissions": [

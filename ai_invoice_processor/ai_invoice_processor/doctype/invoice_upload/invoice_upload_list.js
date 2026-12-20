@@ -1,5 +1,5 @@
 (function () {
-	const DOCTYPE = "AI Invoice Upload";
+	const DOCTYPE = "Invoice Upload";
 	const PDF_FIELD = "pdf_attachment";
 	const METHOD = "ai_invoice_processor.api.invoice.process_pdf_upload";
 	// 0 = a person reviews every invoice before any Draft Purchase Invoice exists.
@@ -20,11 +20,11 @@
 	}
 
 	function ask_override(res) {
-		const records = (res.records || []).map((n) => link("AI Purchase Invoice", n)).join(", ");
+		const records = (res.records || []).map((n) => link("Extracted Invoice", n)).join(", ");
 		return new Promise((resolve) => {
 			frappe.confirm(
 				`${esc(res.message || __("This PDF was already processed."))}<br><br>
-				${__("Existing AI Purchase Invoices")}: ${records || "-"}<br><br>
+				${__("Existing Extracted Invoices")}: ${records || "-"}<br><br>
 				<b>${__("Process it again anyway?")}</b>`,
 				() => resolve(true),
 				() => resolve(false)
@@ -38,7 +38,7 @@
 		const busy = __("Processing {0} with AI. This can take a minute...", [result.file]);
 
 		try {
-			// 1. Create the AI Invoice Upload record
+			// 1. Create the Invoice Upload record
 			const doc = await frappe.db.insert({ doctype: DOCTYPE, [PDF_FIELD]: file_url });
 			result.upload = doc.name;
 
@@ -85,9 +85,9 @@
 			if (r.error) return `<li class="text-danger"><b>${esc(r.file)}</b>: ${esc(r.error)}</li>`;
 			if (r.skipped) return `<li><b>${esc(r.file)}</b>: ${esc(r.skipped)}</li>`;
 			if (!r.created.length) {
-				return `<li class="text-warning"><b>${esc(r.file)}</b>: ${__("no AI Purchase Invoice was created")}<pre>${esc(JSON.stringify(r.raw, null, 2))}</pre></li>`;
+				return `<li class="text-warning"><b>${esc(r.file)}</b>: ${__("no Extracted Invoice was created")}<pre>${esc(JSON.stringify(r.raw, null, 2))}</pre></li>`;
 			}
-			return `<li><b>${esc(r.file)}</b>: ${r.created.map((n) => link("AI Purchase Invoice", n)).join(", ")}</li>`;
+			return `<li><b>${esc(r.file)}</b>: ${r.created.map((n) => link("Extracted Invoice", n)).join(", ")}</li>`;
 		});
 		frappe.msgprint({ title: __("Upload results"), message: `<ul>${rows.join("")}</ul>` });
 	}
