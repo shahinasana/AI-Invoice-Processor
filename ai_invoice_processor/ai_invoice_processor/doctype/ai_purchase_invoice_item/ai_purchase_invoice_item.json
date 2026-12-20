@@ -1,0 +1,130 @@
+{
+ "actions": [],
+ "creation": "2026-12-19 10:49:23.093109",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "item_name",
+  "description",
+  "matched_item",
+  "match_candidates",
+  "match_similarity",
+  "specification_status",
+  "quantity",
+  "uom",
+  "rate",
+  "amount",
+  "discount_percentage",
+  "discount_amount",
+  "taxable_amount",
+  "match_status"
+ ],
+ "fields": [
+  {
+   "columns": 2,
+   "fieldname": "item_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Extracted Item Name"
+  },
+  {
+   "fieldname": "description",
+   "fieldtype": "Small Text",
+   "label": "Description"
+  },
+  {
+   "columns": 2,
+   "fieldname": "matched_item",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Matched ERPNext Item",
+   "options": "Item"
+  },
+  {
+   "fieldname": "match_candidates",
+   "fieldtype": "Code",
+   "label": "Suggested Items",
+   "options": "JSON",
+   "read_only": 1
+  },
+  {
+   "columns": 1,
+   "fieldname": "match_similarity",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Match Similarity",
+   "read_only": 1
+  },
+  {
+   "fieldname": "specification_status",
+   "fieldtype": "Data",
+   "label": "Specification Status",
+   "read_only": 1
+  },
+  {
+   "columns": 1,
+   "fieldname": "quantity",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Quantity"
+  },
+  {
+   "columns": 1,
+   "fieldname": "uom",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "UOM",
+   "options": "UOM"
+  },
+  {
+   "columns": 1,
+   "fieldname": "rate",
+   "fieldtype": "Currency",
+   "in_list_view": 1,
+   "label": "Rate"
+  },
+  {
+   "columns": 1,
+   "fieldname": "amount",
+   "fieldtype": "Currency",
+   "in_list_view": 1,
+   "label": "Amount"
+  },
+  {
+   "fieldname": "discount_percentage",
+   "fieldtype": "Float",
+   "label": "Discount Percentage"
+  },
+  {
+   "fieldname": "discount_amount",
+   "fieldtype": "Currency",
+   "label": "Discount Amount"
+  },
+  {
+   "fieldname": "taxable_amount",
+   "fieldtype": "Currency",
+   "label": "Taxable Amount"
+  },
+  {
+   "columns": 1,
+   "fieldname": "match_status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Matching Status",
+   "options": "Not Checked\nMatched\nUnmatched\nPossible Match\nRequires Review\nAmbiguous\nMissing"
+  }
+ ],
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-19 12:54:55.651791",
+ "modified_by": "Administrator",
+ "module": "AI Invoice Processor",
+ "name": "AI Purchase Invoice Item",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}
