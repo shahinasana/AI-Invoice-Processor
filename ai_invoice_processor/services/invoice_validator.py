@@ -6,11 +6,15 @@ from decimal import Decimal, ROUND_HALF_UP
 
 
 
+
 def round_money(value):
     return Decimal(str(value)).quantize(
         Decimal("0.01"),
         rounding=ROUND_HALF_UP
     )
+
+
+
 
 def validate_invoice_data(invoice_data):
     """Validate extracted purchase invoice data."""
@@ -22,38 +26,36 @@ def validate_invoice_data(invoice_data):
         return {
             "valid": False,
             "errors": ["Invalid invoice data."],
-            "warnings": []
+            "warnings": [],
         }
 
     # 1. Supplier invoice number
-    invoice_no = invoice_data.get("supplier_invoice_no")
-
-    if not invoice_no:
+    if not invoice_data.get("supplier_invoice_no"):
         errors.append("Supplier invoice number is missing.")
 
     # 2. Invoice date
-    invoice_date = invoice_data.get("invoice_date")
+    invoice_date = None
+    raw_invoice_date = invoice_data.get("invoice_date")
 
-    try:
-        if not invoice_date:
-            errors.append("Invoice date is missing.")
-        else:
-            invoice_date = getdate(invoice_date)
-
-    except (ValueError, TypeError, frappe.ValidationError):
-        errors.append("Invalid invoice date.")
+    if not raw_invoice_date:
+        errors.append("Invoice date is missing.")
+    else:
+        try:
+            invoice_date = getdate(raw_invoice_date)
+        except (ValueError, TypeError, frappe.ValidationError):
+            errors.append("Invalid invoice date.")
 
     # 3. Due date
-    due_date = invoice_data.get("due_date")
+    raw_due_date = invoice_data.get("due_date")
 
-    if due_date:
+    if raw_due_date:
         try:
-            due_date = getdate(due_date)
+            due_date = getdate(raw_due_date)
 
             if invoice_date and due_date < invoice_date:
                 errors.append("Due date cannot be before invoice date.")
 
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, frappe.ValidationError):
             errors.append("Invalid due date.")
 
     # 4. Supplier
@@ -71,8 +73,8 @@ def validate_invoice_data(invoice_data):
         errors.append("Invoice must contain at least one item.")
         items = []
 
-    original_subtotal = 0
-    item_discount_total = 0
+    original_subtotal = 0.0
+    item_discount_total = 0.0
 
     for index, item in enumerate(items, start=1):
 
@@ -103,9 +105,7 @@ def validate_invoice_data(invoice_data):
         expected_amount = flt(quantity) * flt(rate)
 
         if amount is None:
-            warnings.append(
-                f"Item {index}: Amount is missing."
-            )
+            warnings.append(f"Item {index}: Amount is missing.")
             amount = expected_amount
 
         elif abs(flt(amount) - expected_amount) > 0.01:
@@ -115,14 +115,14 @@ def validate_invoice_data(invoice_data):
 
         original_amount = flt(amount)
 
+        # Item discount
         item_discount = item.get("discount_amount")
         discount_percentage = item.get("discount_percentage")
 
         if discount_percentage is not None:
             discount_percentage = flt(discount_percentage)
 
-            
-            if discount_percentage < 0 or discount_percentage > 100:
+            if not 0 <= discount_percentage <= 100:
                 errors.append(
                     f"Item {index}: Invalid discount percentage."
                 )
@@ -147,22 +147,18 @@ def validate_invoice_data(invoice_data):
             )
 
         else:
-            item_discount = 0
-
-        
+            item_discount = 0.0
 
         if item_discount < 0 or item_discount > original_amount:
             errors.append(
                 f"Item {index}: Invalid discount amount."
             )
-            item_discount = 0
+            item_discount = 0.0
 
         original_subtotal += original_amount
         item_discount_total += item_discount
 
-
-    # 7. Subtotal and discounts
-
+    # 7. Subtotal and invoice discount
     discount_base = original_subtotal - item_discount_total
 
     invoice_discount = invoice_data.get("discount_amount")
@@ -176,7 +172,7 @@ def validate_invoice_data(invoice_data):
 
         if not 0 <= invoice_discount_percentage <= 100:
             errors.append("Invalid invoice-level discount.")
-            invoice_discount = 0
+            invoice_discount = 0.0
 
         else:
             expected_discount = (
@@ -192,11 +188,11 @@ def validate_invoice_data(invoice_data):
                 invoice_discount = expected_discount
 
     elif invoice_discount is None:
-        invoice_discount = 0
+        invoice_discount = 0.0
 
     if invoice_discount < 0 or invoice_discount > discount_base:
         errors.append("Invalid invoice-level discount.")
-        invoice_discount = 0
+        invoice_discount = 0.0
 
     calculated_subtotal = (
         original_subtotal - item_discount_total - invoice_discount
@@ -219,7 +215,7 @@ def validate_invoice_data(invoice_data):
         errors.append("Invalid tax details.")
         taxes = []
 
-    calculated_tax = 0
+    calculated_tax = 0.0
 
     for index, tax in enumerate(taxes, start=1):
 
@@ -242,8 +238,7 @@ def validate_invoice_data(invoice_data):
 
                 if abs(description_rate - flt(tax_rate)) > 0.001:
                     errors.append(
-                        f"Tax {index}: Tax description rate does not "
-                        "match extracted tax rate."
+                        f"Tax {index}: Tax description rate does not match extracted tax rate."
                     )
 
         if tax_amount is None or flt(tax_amount) < 0:
@@ -256,6 +251,7 @@ def validate_invoice_data(invoice_data):
             warnings.append(
                 f"Tax {index}: Tax rate is missing or invalid."
             )
+
         else:
             taxable_amount = tax.get("taxable_amount")
 
@@ -268,13 +264,10 @@ def validate_invoice_data(invoice_data):
 
             if abs(flt(tax_amount) - expected_tax) > 0.01:
                 errors.append(
-                    f"Tax {index}: Tax amount does not match "
-                    "taxable amount and tax rate."
+                    f"Tax {index}: Tax amount does not match taxable amount and tax rate."
                 )
 
         calculated_tax += flt(tax_amount)
-
-
 
     # 9. Grand total
     grand_total = invoice_data.get("grand_total")
@@ -287,22 +280,18 @@ def validate_invoice_data(invoice_data):
 
     elif subtotal is not None:
         expected_total = flt(subtotal) + calculated_tax
-
         difference = abs(flt(grand_total) - expected_total)
 
-        tolerance = 1.00
-
-        if difference > tolerance:
+        if difference > 1.00:
             errors.append(
                 "Grand total does not match subtotal plus taxes."
             )
 
         elif difference > 0.001:
             warnings.append(
-                f"Minor rounding difference detected: "
-                f"{round(difference, 2)}."
+                f"Minor rounding difference detected: {round(difference, 2)}."
             )
-    
+
     return {
         "valid": len(errors) == 0,
         "errors": errors,
@@ -310,8 +299,6 @@ def validate_invoice_data(invoice_data):
         "calculated_subtotal": round(calculated_subtotal, 2),
         "calculated_tax": round(calculated_tax, 2),
         "grand_total": (
-            flt(grand_total)
-            if grand_total is not None else None
-        )
+            flt(grand_total) if grand_total is not None else None
+        ),
     }
-

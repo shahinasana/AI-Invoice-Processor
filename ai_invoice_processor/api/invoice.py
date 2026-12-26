@@ -1,4 +1,5 @@
 import json
+
 import frappe
 from frappe import _
 from frappe.utils import flt, getdate, sbool
@@ -7,6 +8,380 @@ from frappe.utils.file_manager import get_file
 from ai_invoice_processor.services.invoice_extractor import compute_pdf_hash
 from ai_invoice_processor.services.invoice_processor import process_invoice
 
+
+# ===========================================================================
+# GRAND TOTAL CONSISTENCY
+# ===========================================================================
+
+def _computed_grand_total(doc, meta):
+    """Compute expected grand total from items + taxes.
+
+    - Item amount: prefer stored `amount`; fall back to qty * rate.
+    - Tax amount:  prefer stored `amount`; fall back to items_total * rate / 100.
+    """
+    items_total = 0.0
+    for row in (doc.get("items") or []):
+        amt = flt(row.get("amount"))
+        if not amt:
+            amt = flt(row.get("quantity")) * flt(row.get("rate"))
+        items_total += amt
+
+    taxes_total = 0.0
+    for row in (doc.get("taxes") or []):
+        amt = flt(row.get("amount"))
+        if not amt:
+            rate = flt(row.get("rate"))
+            if rate:
+                amt = items_total * rate / 100.0
+        taxes_total += amt
+
+    return items_total + taxes_total
+
+
+def _grand_total_state(doc, meta, tolerance=1.00):
+    """Return (stored, computed, mismatch_bool) for grand_total.
+
+    Tolerance of ₹1 allows normal round-off to the nearest rupee.
+    """
+    stored = flt(doc.get("grand_total"))
+    items = doc.get("items") or []
+    if stored <= 0 or not items:
+        return stored, 0.0, False  # missing_grand_total / missing_items handle these
+
+    computed = _computed_grand_total(doc, meta)
+    if computed <= 0:
+        return stored, 0.0, False
+
+    return stored, computed, abs(stored - computed) > tolerance
+
+
+# ===========================================================================
+# VALIDATION REFRESH
+# ===========================================================================
+
+def _basic_validation(doc, meta):
+    """Authoritative validator for the readiness gate. Re-checks exactly the
+    fields/values PI creation needs so that once the user maps items or
+    selects a supplier, validation_status flips back to Valid."""
+    errors = []
+
+    for field, label in (
+        ("supplier", _("Supplier")),
+        ("supplier_invoice_no", _("Supplier Invoice Number")),
+        ("invoice_date", _("Invoice Date")),
+        ("currency", _("Currency")),
+    ):
+        if meta.has_field(field) and not doc.get(field):
+            errors.append(_("{0} is missing").format(label))
+
+    items = doc.get("items") or []
+    if not items:
+        errors.append(_("No invoice items were extracted"))
+    else:
+        for row in items:
+            if not (row.get("matched_item") or row.get("item_code")):
+                errors.append(_("Row {0}: item is not matched").format(row.idx))
+            if row.get("quantity") is None or flt(row.get("quantity")) <= 0:
+                errors.append(_("Row {0}: quantity is missing or invalid").format(row.idx))
+            if row.get("rate") is None or row.get("rate") == "":
+                errors.append(_("Row {0}: rate is missing").format(row.idx))
+
+        # --- Grand total consistency ---
+        stored, computed, mismatch = _grand_total_state(doc, meta)
+        if mismatch:
+            errors.append(
+                _("Grand total {0} does not match items + taxes {1}").format(
+                    "{:,.2f}".format(stored),
+                    "{:,.2f}".format(computed),
+                )
+            )
+
+    status = "Valid" if not errors else "Invalid"
+    return status, "\n".join(errors), ""
+
+
+def _try_real_validator(doc):
+    """Probe common validator entry points. Returns (status, errors, warnings)
+    or None when nothing is callable."""
+    for import_path, func_name in (
+        ("ai_invoice_processor.services.validator", "validate_invoice"),
+        ("ai_invoice_processor.services.invoice_processor", "validate_invoice"),
+        ("ai_invoice_processor.services.invoice_processor", "validate_invoice_data"),
+    ):
+        try:
+            mod = __import__(import_path, fromlist=[func_name])
+            validator = getattr(mod, func_name, None)
+            if validator is None:
+                continue
+
+            result = validator(doc) or {}
+
+            if isinstance(result, dict):
+                status = result.get("status") or result.get("validation_status")
+                errors = result.get("errors") or result.get("validation_errors") or ""
+                warnings = result.get("warnings") or result.get("validation_warnings") or ""
+                if status is not None:
+                    return status, errors, warnings
+
+            elif isinstance(result, tuple) and len(result) >= 2:
+                status = "Valid" if result[0] else "Invalid"
+                errors = result[1] or ""
+                warnings = result[2] if len(result) > 2 else ""
+                return status, errors, warnings
+
+        except Exception:
+            continue
+
+    return None
+
+
+def _refresh_validation_status(doc_name):
+    """Re-run validation for one Extracted Invoice and persist the result."""
+    if not frappe.db.exists("Extracted Invoice", doc_name):
+        return
+
+    doc = frappe.get_doc("Extracted Invoice", doc_name)
+    meta = frappe.get_meta("Extracted Invoice")
+    if not meta.has_field("validation_status"):
+        return
+
+    prev_status = (doc.get("validation_status") or "").strip()
+    prev_errors = (doc.get("validation_errors") or "").strip()
+
+    status, errors, warnings = _basic_validation(doc, meta)
+
+    real_status = None
+    real_errors = ""
+    real_warnings = ""
+    real = _try_real_validator(doc)
+    if real:
+        r_status, r_errors, r_warnings = real
+        real_status = str(r_status).strip() if r_status else ""
+        if isinstance(r_errors, (list, tuple)):
+            r_errors = "\n".join(str(e) for e in r_errors if e)
+        if isinstance(r_warnings, (list, tuple)):
+            r_warnings = "\n".join(str(w) for w in r_warnings if w)
+        real_errors = str(r_errors or "").strip()
+        real_warnings = str(r_warnings or "").strip()
+
+    if real_warnings:
+        warnings = (warnings + "\n" + real_warnings).strip() if warnings else real_warnings
+
+    if status == "Invalid" and real_errors:
+        errors = (errors + "\n" + real_errors).strip() if errors else real_errors
+
+    status_norm = (str(status) if status else "").strip()
+    if status_norm.lower() in ("valid", "ok", "passed", "success"):
+        status_norm = "Valid"
+    elif status_norm.lower() in ("invalid", "failed", "error"):
+        status_norm = "Invalid"
+
+    if prev_status == "Valid" and status_norm == "Invalid" and not errors:
+        status_norm = "Valid"
+
+    updates = {}
+    if (doc.get("validation_status") or "") != status_norm:
+        updates["validation_status"] = status_norm
+    if (doc.get("validation_errors") or "") != errors:
+        updates["validation_errors"] = errors
+    if (
+        meta.has_field("validation_warnings")
+        and (doc.get("validation_warnings") or "") != warnings
+    ):
+        updates["validation_warnings"] = warnings
+
+    if updates:
+        try:
+            frappe.db.set_value(
+                "Extracted Invoice", doc_name, updates, update_modified=False
+            )
+            frappe.clear_document_cache("Extracted Invoice", doc_name)
+        except Exception:
+            frappe.log_error(
+                frappe.get_traceback(),
+                f"Could not save validation status for {doc_name}",
+            )
+
+
+# ===========================================================================
+# REVIEW FLAG REFRESH
+# ===========================================================================
+
+def _compute_needs_review(doc, meta):
+    if meta.has_field("supplier") and not doc.get("supplier"):
+        return True
+    if meta.has_field("processing_status") and doc.get("processing_status") != "Completed":
+        return True
+    if meta.has_field("validation_status") and doc.get("validation_status") != "Valid":
+        return True
+    if meta.has_field("duplicate_status") and doc.get("duplicate_status") == "Duplicate":
+        return True
+
+    items = doc.get("items") or []
+    if not items:
+        return True
+    for row in items:
+        if not (row.get("matched_item") or row.get("item_code")):
+            return True
+        if row.get("quantity") is None or flt(row.get("quantity")) <= 0:
+            return True
+        if row.get("rate") is None or row.get("rate") == "":
+            return True
+
+    return False
+
+
+def _refresh_review_flag(doc_name):
+    if not frappe.db.exists("Extracted Invoice", doc_name):
+        return
+
+    meta = frappe.get_meta("Extracted Invoice")
+    if not meta.has_field("review_required"):
+        return
+
+    doc = frappe.get_doc("Extracted Invoice", doc_name)
+    if not doc.get("review_required"):
+        return
+
+    if _compute_needs_review(doc, meta):
+        return
+
+    try:
+        frappe.db.set_value(
+            "Extracted Invoice", doc_name, "review_required", 0, update_modified=False
+        )
+        frappe.clear_document_cache("Extracted Invoice", doc_name)
+    except Exception:
+        frappe.log_error(
+            frappe.get_traceback(),
+            f"Could not clear review_required for {doc_name}",
+        )
+
+
+@frappe.whitelist()
+def mark_reviewed(doc_name):
+    if not doc_name:
+        frappe.throw(_("Extracted Invoice name is required."))
+
+    doc = frappe.get_doc("Extracted Invoice", doc_name)
+    doc.check_permission("write")
+
+    frappe.db.set_value(
+        "Extracted Invoice", doc_name, "review_required", 0, update_modified=False
+    )
+    frappe.clear_document_cache("Extracted Invoice", doc_name)
+
+    return get_invoice_readiness(doc_name)
+
+
+# ===========================================================================
+# GRAND TOTAL RECALCULATION
+# ===========================================================================
+
+@frappe.whitelist()
+def recalculate_grand_total(doc_name):
+    """Set grand_total to items + taxes computed value. User-initiated
+    reconciliation from a form button — never called automatically."""
+    if not doc_name:
+        frappe.throw(_("Extracted Invoice name is required."))
+
+    doc = frappe.get_doc("Extracted Invoice", doc_name)
+    doc.check_permission("write")
+    meta = frappe.get_meta("Extracted Invoice")
+
+    items = doc.get("items") or []
+    if not items:
+        frappe.throw(_("Cannot compute grand total — no items on this invoice."))
+
+    computed = _computed_grand_total(doc, meta)
+    if computed <= 0:
+        frappe.throw(_("Cannot compute grand total — items or taxes are empty."))
+
+    frappe.db.set_value(
+        "Extracted Invoice", doc_name, "grand_total", computed, update_modified=False
+    )
+    frappe.clear_document_cache("Extracted Invoice", doc_name)
+
+    _refresh_validation_status(doc_name)
+    _refresh_review_flag(doc_name)
+    return get_invoice_readiness(doc_name)
+
+
+# ===========================================================================
+# HOOKS AND MANUAL REFRESH
+# ===========================================================================
+
+def refresh_validation_on_update(doc, method=None):
+    try:
+        _refresh_validation_status(doc.name)
+        _refresh_review_flag(doc.name)
+    except Exception:
+        frappe.log_error(
+            frappe.get_traceback(),
+            f"refresh_validation_on_update failed for {doc.name}",
+        )
+
+
+@frappe.whitelist()
+def refresh_statuses(doc_name):
+    if not doc_name:
+        frappe.throw(_("Extracted Invoice name is required."))
+
+    from ai_invoice_processor.services.duplicate_checker import (
+        refresh_duplicate_status as _refresh_dup,
+    )
+
+    _refresh_validation_status(doc_name)
+    _refresh_dup(doc_name)
+    _refresh_review_flag(doc_name)
+    return get_invoice_readiness(doc_name)
+
+
+@frappe.whitelist()
+def debug_validation(doc_name):
+    if not doc_name or not frappe.db.exists("Extracted Invoice", doc_name):
+        frappe.throw(_("Extracted Invoice not found."))
+
+    doc = frappe.get_doc("Extracted Invoice", doc_name)
+    meta = frappe.get_meta("Extracted Invoice")
+
+    basic_status, basic_errors, basic_warnings = _basic_validation(doc, meta)
+    stored, computed, mismatch = _grand_total_state(doc, meta)
+    real = _try_real_validator(doc)
+
+    return {
+        "doc_name": doc_name,
+        "current": {
+            "validation_status": doc.get("validation_status"),
+            "validation_errors": doc.get("validation_errors"),
+            "grand_total": doc.get("grand_total"),
+        },
+        "basic_validation": {
+            "status": basic_status,
+            "errors": basic_errors,
+            "warnings": basic_warnings,
+        },
+        "grand_total_check": {
+            "stored": flt(stored),
+            "computed": flt(computed),
+            "mismatch": mismatch,
+        },
+        "real_validator": (
+            {
+                "available": True,
+                "status": str(real[0]) if real[0] else None,
+                "errors": str(real[1])[:2000] if real[1] else "",
+                "warnings": str(real[2])[:2000] if real[2] else "",
+            }
+            if real is not None
+            else {"available": False}
+        ),
+    }
+
+
+# ===========================================================================
+# EXISTING HELPERS
+# ===========================================================================
 
 def _resolve_company_for_doc(doc):
     if getattr(doc, "company", None):
@@ -140,7 +515,6 @@ def _populate_ai_invoice_doc(target_doc, invoice_result, pdf_hash=None, batch_id
             target_doc.review_required = 1
         _apply_supplier_or_record_error(target_doc, raw_supplier_name)
 
-    # Replace child items safely
     if meta.has_field("items"):
         target_doc.set("items", [])
         matched_items = matching.get("items") or []
@@ -160,7 +534,6 @@ def _populate_ai_invoice_doc(target_doc, invoice_result, pdf_hash=None, batch_id
                     row["matched_item"] = match_info.get("item_code")
             target_doc.append("items", row)
 
-    # Replace child taxes safely
     if meta.has_field("taxes"):
         target_doc.set("taxes", [])
         for tax in inv.get("taxes") or []:
@@ -172,186 +545,6 @@ def _populate_ai_invoice_doc(target_doc, invoice_result, pdf_hash=None, batch_id
                     "amount": flt(tax.get("amount")),
                 },
             )
-
-
-@frappe.whitelist()
-def process_pdf_upload(doc_name, force_reprocess=False):
-    if not doc_name:
-        frappe.throw(_("Document name is required."))
-
-    force_reprocess = frappe.utils.sbool(force_reprocess)
-
-    if frappe.db.exists("Invoice Upload", doc_name):
-        batch_doc = frappe.get_doc("Invoice Upload", doc_name)
-        batch_doc.check_permission("write")
-
-        pdf_content = _get_pdf_bytes_from_doc(batch_doc)
-        pdf_hash = compute_pdf_hash(pdf_content)
-        company = _resolve_company_for_doc(batch_doc)
-
-        existing_batch = frappe.db.get_value(
-            "Invoice Upload",
-            {"pdf_hash": pdf_hash, "status": "Processed", "name": ["!=", batch_doc.name]},
-            "name",
-        )
-        if existing_batch and not force_reprocess:
-            batch_doc.db_set({"pdf_hash": pdf_hash, "status": "Duplicate"})
-            existing_records = frappe.get_all(
-                "Extracted Invoice",
-                filters={"upload_batch": existing_batch},
-                pluck="name",
-            )
-            return {
-                "status": "duplicate_pack",
-                "pdf_hash": pdf_hash,
-                "existing_batch": existing_batch,
-                "records": existing_records,
-                "message": _(
-                    "This PDF pack (SHA-256 {0}) was already processed in batch {1}."
-                ).format(pdf_hash[:12], existing_batch),
-            }
-
-        batch_doc.db_set({"pdf_hash": pdf_hash, "status": "Processing"})
-        batch_result = process_invoice(pdf_content, doc_name=batch_doc.name, company=company)
-        if not batch_result.get("success"):
-            batch_doc.db_set("status", "Failed")
-            frappe.throw(batch_result.get("message") or _("Failed to process PDF invoices."))
-
-        invoices = batch_result.get("invoices") or []
-        if not invoices:
-            batch_doc.db_set("status", "Failed")
-            frappe.throw(_("No invoices could be extracted from {0}.").format(batch_doc.name))
-
-        meta = frappe.get_meta("Extracted Invoice")
-        batch_pdf = getattr(batch_doc, "pdf_attachment", None)
-        created_docs = []
-
-        for inv_result in invoices:
-            inv_doc = frappe.new_doc("Extracted Invoice")
-            if meta.has_field("company") and company:
-                inv_doc.company = company
-            if meta.has_field("upload_batch"):
-                inv_doc.upload_batch = batch_doc.name
-            if meta.has_field("batch_id"):
-                inv_doc.batch_id = batch_doc.name
-            if meta.has_field("pdf_hash"):
-                inv_doc.pdf_hash = pdf_hash
-            if meta.has_field("pdf_attachment") and batch_pdf:
-                inv_doc.pdf_attachment = batch_pdf
-
-            _populate_ai_invoice_doc(inv_doc, inv_result, pdf_hash=pdf_hash, batch_id=batch_doc.name)
-            inv_doc.insert()
-            created_docs.append(inv_doc.name)
-
-            auto_pi_name = None
-            if _should_auto_create_draft_pi(inv_doc, inv_result):
-                try:
-                    pi_res = create_purchase_invoice(inv_doc.name, allow_duplicate_override=False) or {}
-                    auto_pi_name = pi_res.get("purchase_invoice") or frappe.db.get_value(
-                        "Extracted Invoice", inv_doc.name, "purchase_invoice"
-                    )
-                except Exception as exc:
-                    frappe.log_error(
-                        frappe.get_traceback(),
-                        f"Auto Draft PI Failed - {inv_doc.name}",
-                    )
-                    if meta.has_field("review_required"):
-                        inv_doc.db_set("review_required", 1)
-                    if meta.has_field("validation_errors"):
-                        existing = (inv_doc.get("validation_errors") or "").strip()
-                        msg = f"Auto Draft PI failed: {exc}"
-                        if msg not in existing:
-                            inv_doc.db_set(
-                                "validation_errors",
-                                f"{existing}\n{msg}".strip() if existing else msg,
-                            )
-
-        batch_doc.db_set({
-            "pdf_hash": pdf_hash,
-            "invoice_count": len(created_docs),
-            "status": "Processed",
-        })
-
-        return {
-            "status": "processed",
-            "pdf_hash": pdf_hash,
-            "batch_id": batch_doc.name,
-            "invoice_count": len(created_docs),
-            "records": created_docs,
-            "results": [
-                {
-                    "record": rec,
-                    "supplier_invoice_no": (invoices[i].get("invoice_data") or {}).get("supplier_invoice_no"),
-                    "duplicate_status": invoices[i].get("duplicate_status"),
-                    "requires_review": invoices[i].get("requires_review"),
-                }
-                for i, rec in enumerate(created_docs)
-            ],
-        }
-
-    # Legacy fallback if called directly with an Extracted Invoice name
-    primary_doc = frappe.get_doc("Extracted Invoice", doc_name)
-    primary_doc.check_permission("write")
-
-    pdf_content = _get_pdf_bytes_from_doc(primary_doc)
-    pdf_hash = compute_pdf_hash(pdf_content)
-
-    existing_matches = _find_existing_hash_matches(pdf_hash, exclude_name=primary_doc.name)
-    if existing_matches and not force_reprocess:
-        existing_names = ", ".join(m["name"] for m in existing_matches)
-        return {
-            "status": "duplicate_pack",
-            "pdf_hash": pdf_hash,
-            "existing_records": existing_matches,
-            "message": _(
-                "This PDF pack (SHA-256 {0}) was already uploaded in: {1}. Pass force_reprocess=1 to split again."
-            ).format(pdf_hash[:12], existing_names),
-        }
-
-    company = _resolve_company_for_doc(primary_doc)
-    batch_result = process_invoice(pdf_content, doc_name=primary_doc.name, company=company)
-    if not batch_result.get("success"):
-        frappe.throw(batch_result.get("message") or _("Failed to process PDF invoices."))
-
-    invoices = batch_result.get("invoices") or []
-    batch_id = getattr(primary_doc, "upload_batch", None) or primary_doc.name
-    created_docs = []
-
-    _populate_ai_invoice_doc(primary_doc, invoices[0], pdf_hash=pdf_hash, batch_id=batch_id)
-    primary_doc.save()
-    created_docs.append(primary_doc.name)
-
-    primary_pdf = getattr(primary_doc, "pdf_attachment", None)
-    meta = frappe.get_meta("Extracted Invoice")
-
-    for inv_result in invoices[1:]:
-        sibling = frappe.new_doc("Extracted Invoice")
-        if meta.has_field("company") and company:
-            sibling.company = company
-        if meta.has_field("upload_batch") and getattr(primary_doc, "upload_batch", None):
-            sibling.upload_batch = primary_doc.upload_batch
-        if primary_pdf and meta.has_field("pdf_attachment"):
-            sibling.pdf_attachment = primary_pdf
-        _populate_ai_invoice_doc(sibling, inv_result, pdf_hash=pdf_hash, batch_id=batch_id)
-        sibling.insert()
-        created_docs.append(sibling.name)
-
-    return {
-        "status": "processed",
-        "pdf_hash": pdf_hash,
-        "batch_id": batch_id,
-        "invoice_count": len(created_docs),
-        "records": created_docs,
-        "results": [
-            {
-                "record": rec,
-                "supplier_invoice_no": (invoices[i].get("invoice_data") or {}).get("supplier_invoice_no"),
-                "duplicate_status": invoices[i].get("duplicate_status"),
-                "requires_review": invoices[i].get("requires_review"),
-            }
-            for i, rec in enumerate(created_docs)
-        ],
-    }
 
 
 @frappe.whitelist()
@@ -395,10 +588,23 @@ def get_batch_siblings(doc_name):
     rows = frappe.get_all("Extracted Invoice", filters=filters, fields=fields, order_by="creation asc")
     return {"batch_id": batch_id, "siblings": rows}
 
+
+# ===========================================================================
+# READINESS
+# ===========================================================================
+
 @frappe.whitelist()
 def get_invoice_readiness(doc_name):
     if not doc_name:
         frappe.throw(_("Extracted Invoice name is required."))
+
+    from ai_invoice_processor.services.duplicate_checker import (
+        refresh_duplicate_status as _refresh_dup
+    )
+
+    _refresh_dup(doc_name)
+    _refresh_validation_status(doc_name)
+    _refresh_review_flag(doc_name)
 
     doc = frappe.get_doc("Extracted Invoice", doc_name)
     doc.check_permission("read")
@@ -407,57 +613,142 @@ def get_invoice_readiness(doc_name):
     blockers = []
     warnings = []
 
-    existing_pi = doc.get("purchase_invoice") if meta.has_field("purchase_invoice") else None
-    duplicate_status = doc.get("duplicate_status") if meta.has_field("duplicate_status") else None
-    upload_batch = doc.get("upload_batch") if meta.has_field("upload_batch") else None
+    def add_blocker(code, label, **extra):
+        blockers.append({"code": code, "label": label, **extra})
 
-    company = None
-    if meta.has_field("company") and doc.get("company"):
-        company = doc.get("company")
-    elif upload_batch and frappe.db.exists("Invoice Upload", upload_batch):
+    existing_pi = doc.get("purchase_invoice")
+    duplicate_status = doc.get("duplicate_status")
+    upload_batch = doc.get("upload_batch")
+
+    # 1. Company
+    company = doc.get("company") if meta.has_field("company") else None
+    if not company and upload_batch and frappe.db.exists("Invoice Upload", upload_batch):
         company = frappe.db.get_value("Invoice Upload", upload_batch, "company")
     if not company:
         company = frappe.defaults.get_global_default("company")
-
     if not company:
-        blockers.append({"code": "missing_company", "label": _("Company is missing")})
+        add_blocker("missing_company", _("Company is missing"))
 
-    if not doc.get("supplier"):
-        blockers.append({"code": "missing_supplier", "label": _("Supplier is not matched")})
+    # 2. Processing status
+    if doc.get("processing_status") != "Completed":
+        add_blocker("processing_incomplete", _("Invoice extraction is not completed"))
 
-    if duplicate_status == "Duplicate" and not existing_pi:
-        blockers.append({"code": "duplicate_invoice", "label": _("Marked as Duplicate (override required)")})
+    # 3. Required invoice information
+    required_fields = [
+        ("supplier", _("Supplier")),
+        ("supplier_invoice_no", _("Supplier Invoice Number")),
+        ("invoice_date", _("Invoice Date")),
+        ("currency", _("Currency")),
+        ("grand_total", _("Grand Total")),
+    ]
+    for fieldname, label in required_fields:
+        value = doc.get(fieldname)
+        if fieldname == "grand_total" and (value is None or value == "" or value == 0):
+            try:
+                value = json.loads(doc.get("extracted_data") or "{}").get("grand_total")
+            except Exception:
+                value = None
+        if value is None or str(value).strip() == "":
+            add_blocker("missing_" + fieldname, _("{0} is missing").format(label))
 
+    # 4. Validation status and errors
+    if doc.get("validation_status") != "Valid":
+        add_blocker("validation_not_valid", _("Invoice validation failed"))
+
+    validation_errors = doc.get("validation_errors")
+    if validation_errors:
+        add_blocker(
+            "validation_errors",
+            _("Validation errors: {0}").format(str(validation_errors))
+        )
+
+    validation_warnings = doc.get("validation_warnings")
+    if validation_warnings:
+        warnings.append({"code": "validation_warnings", "label": str(validation_warnings)})
+
+    # 4a. Grand total consistency (also covered by validation_errors above;
+    #     surfaced separately so the UI can offer a recalculate action)
+    stored_gt, computed_gt, gt_mismatch = _grand_total_state(doc, meta)
+    if gt_mismatch:
+        add_blocker(
+            "grand_total_mismatch",
+            _("Grand total ({0}) does not match items + taxes ({1})").format(
+                "{:,.2f}".format(stored_gt), "{:,.2f}".format(computed_gt)
+            ),
+            stored=flt(stored_gt),
+            computed=flt(computed_gt),
+        )
+
+    # 5. Duplicate check
+    if duplicate_status == "Duplicate":
+        add_blocker(
+            "duplicate_invoice",
+            _("Duplicate invoice detected. Resolve before proceeding.")
+        )
+    elif duplicate_status != "Unique":
+        add_blocker("duplicate_not_checked", _("Duplicate verification is pending."))
+
+    # 6. Manual review
+    review_required = bool(doc.get("review_required"))
+    if review_required:
+        add_blocker("manual_review", _("Manual review is required"))
+
+    # 7. Item matching and required item values
     unmatched_items = []
-    for row in doc.get("items") or []:
+    invalid_items = []
+    items = doc.get("items") or []
+    if not items:
+        add_blocker("missing_items", _("No invoice items were extracted"))
+
+    for row in items:
+        description = (
+            row.get("item_name")
+            or row.get("description")
+            or _("Row {0}").format(row.idx)
+        )
         matched = row.get("matched_item") or row.get("item_code")
+        item_info = {
+            "row_name": row.name,
+            "idx": row.idx,
+            "description": description,
+            "qty": row.get("quantity"),
+            "rate": row.get("rate"),
+        }
         if not matched:
-            unmatched_items.append({
-                "row_name": row.name,
-                "idx": row.idx,
-                "description": row.get("item_name") or row.get("description") or _("Row {0}").format(row.idx),
-                "qty": row.get("quantity"),
-                "rate": row.get("rate"),
-            })
+            unmatched_items.append(item_info)
+        if row.get("quantity") is None or flt(row.get("quantity")) <= 0:
+            invalid_items.append({**item_info, "problem": _("Quantity is missing or invalid")})
+        if row.get("rate") is None or row.get("rate") == "":
+            invalid_items.append({**item_info, "problem": _("Rate is missing")})
 
     if unmatched_items:
-        blockers.append({
-            "code": "unmatched_items",
-            "label": _("{0} item row(s) missing Matched ERPNext Item").format(len(unmatched_items)),
-            "rows": unmatched_items,
-        })
+        add_blocker(
+            "unmatched_items",
+            _("{0} item(s) are not matched with ERPNext Items").format(len(unmatched_items)),
+            rows=unmatched_items
+        )
+    if invalid_items:
+        add_blocker(
+            "invalid_items",
+            _("{0} item row(s) have missing or invalid values").format(len(invalid_items)),
+            rows=invalid_items
+        )
 
+    # 8. Tax warnings
     for row in doc.get("taxes") or []:
-        desc = (row.get("description") or "").strip()
-        if not desc:
-            warnings.append({"code": "tax_desc", "label": _("Tax row {0} has no description").format(row.idx)})
+        if not (row.get("description") or "").strip():
+            warnings.append({
+                "code": "tax_description",
+                "label": _("Tax row {0} has no description").format(row.idx)
+            })
 
+    # 9. Final readiness
     if existing_pi:
         state = "pi_created"
         label = _("PI Created")
     elif blockers:
         state = "blocked"
-        label = _("Blocked")
+        label = _("Needs Attention")
     else:
         state = "ready"
         label = _("Ready for Draft PI")
@@ -468,71 +759,93 @@ def get_invoice_readiness(doc_name):
         "upload_batch": upload_batch,
         "supplier": doc.get("supplier"),
         "supplier_invoice_no": doc.get("supplier_invoice_no"),
+        "invoice_date": doc.get("invoice_date"),
+        "currency": doc.get("currency"),
+        "grand_total": doc.get("grand_total"),
+        "computed_grand_total": flt(computed_gt),
+        "grand_total_mismatch": gt_mismatch,
+        "processing_status": doc.get("processing_status"),
+        "validation_status": doc.get("validation_status"),
         "duplicate_status": duplicate_status,
+        "review_required": review_required,
         "purchase_invoice": existing_pi,
         "state": state,
         "label": label,
-        "can_create_pi": (not existing_pi) and (len(blockers) == 0),
+        "can_create_pi": bool(not existing_pi and not blockers),
         "blockers": blockers,
         "warnings": warnings,
         "unmatched_items": unmatched_items,
+        "invalid_items": invalid_items,
     }
 
 
+# ===========================================================================
+# BATCH REVIEW QUEUE
+# ===========================================================================
+
 @frappe.whitelist()
 def get_batch_review_queue(upload_batch=None, state_filter=None):
-	meta = frappe.get_meta("Extracted Invoice")
-	filters = {}
-	if upload_batch and meta.has_field("upload_batch"):
-		filters["upload_batch"] = upload_batch
+    meta = frappe.get_meta("Extracted Invoice")
+    filters = {}
+    if upload_batch and meta.has_field("upload_batch"):
+        filters["upload_batch"] = upload_batch
 
-	names = frappe.get_all(
-		"Extracted Invoice",
-		filters=filters,
-		pluck="name",
-		order_by="creation desc",
-		limit_page_length=100,
-	)
+    names = frappe.get_all(
+        "Extracted Invoice",
+        filters=filters,
+        pluck="name",
+        order_by="creation desc",
+        limit_page_length=100,
+    )
 
-	items = []
-	summary = {"total": 0, "blocked": 0, "ready": 0, "pi_created": 0}
-	for name in names:
-		info = get_invoice_readiness(name)
-		summary["total"] += 1
-		summary[info["state"]] = summary.get(info["state"], 0) + 1
-		if state_filter and state_filter != "all" and info["state"] != state_filter:
-			continue
-		items.append(info)
+    items = []
+    summary = {"total": 0, "blocked": 0, "ready": 0, "pi_created": 0}
+    for name in names:
+        info = get_invoice_readiness(name)
+        summary["total"] += 1
+        summary[info["state"]] = summary.get(info["state"], 0) + 1
+        if state_filter and state_filter != "all" and info["state"] != state_filter:
+            continue
+        items.append(info)
 
-	return {"summary": summary, "invoices": items}
+    return {"summary": summary, "invoices": items}
+
+
+# ===========================================================================
+# ITEM MAPPING
+# ===========================================================================
 
 @frappe.whitelist()
 def map_invoice_item(doc_name, row_name, item_code):
-	if not doc_name or not row_name or not item_code:
-		frappe.throw(_("Document name, row name, and item code are required."))
+    if not doc_name or not row_name or not item_code:
+        frappe.throw(_("Document name, row name, and item code are required."))
 
-	if not frappe.db.exists("Item", item_code):
-		frappe.throw(_("Item {0} does not exist.").format(item_code))
+    if not frappe.db.exists("Item", item_code):
+        frappe.throw(_("Item {0} does not exist.").format(item_code))
 
-	doc = frappe.get_doc("Extracted Invoice", doc_name)
-	doc.check_permission("write")
+    doc = frappe.get_doc("Extracted Invoice", doc_name)
+    doc.check_permission("write")
 
-	target_row = next((r for r in (doc.get("items") or []) if r.name == row_name), None)
-	if not target_row:
-		frappe.throw(_("Item row {0} not found on {1}.").format(row_name, doc_name))
+    target_row = next((r for r in (doc.get("items") or []) if r.name == row_name), None)
+    if not target_row:
+        frappe.throw(_("Item row {0} not found on {1}.").format(row_name, doc_name))
 
-	item_meta = frappe.db.get_value("Item", item_code, ["item_name", "stock_uom"], as_dict=True) or {}
-	target_row.matched_item = item_code
-	if hasattr(target_row, "match_status"):
-		target_row.match_status = "Matched"
-	if hasattr(target_row, "item_name") and item_meta.get("item_name"):
-		target_row.item_name = item_meta["item_name"]
-	if hasattr(target_row, "uom") and item_meta.get("stock_uom") and not target_row.get("uom"):
-		target_row.uom = item_meta["stock_uom"]
+    item_meta = frappe.db.get_value("Item", item_code, ["item_name", "stock_uom"], as_dict=True) or {}
+    target_row.matched_item = item_code
+    if hasattr(target_row, "match_status"):
+        target_row.match_status = "Matched"
+    if hasattr(target_row, "item_name") and item_meta.get("item_name"):
+        target_row.item_name = item_meta["item_name"]
+    if hasattr(target_row, "uom") and item_meta.get("stock_uom") and not target_row.get("uom"):
+        target_row.uom = item_meta["stock_uom"]
 
-	doc.save()
-	return get_invoice_readiness(doc.name)
+    doc.save()  # triggers on_update → validation + review flag refresh
+    return get_invoice_readiness(doc.name)
 
+
+# ===========================================================================
+# AUTO DRAFT PI + CREATE PURCHASE INVOICE
+# ===========================================================================
 
 @frappe.whitelist()
 def _should_auto_create_draft_pi(inv_doc, inv_result):
@@ -563,19 +876,32 @@ def _should_auto_create_draft_pi(inv_doc, inv_result):
     readiness = get_invoice_readiness(inv_doc.name)
     return not readiness.get("blockers")
 
+
 @frappe.whitelist()
 def create_purchase_invoice(doc_name, allow_duplicate_override=False):
     if not doc_name:
         frappe.throw(_("Extracted Invoice name is required."))
 
-    allow_duplicate_override = frappe.utils.sbool(allow_duplicate_override)
+    from ai_invoice_processor.services.duplicate_checker import (
+        refresh_duplicate_status as _refresh_dup,
+        assert_not_duplicate as _assert_not_dup,
+    )
+
+    _refresh_dup(doc_name)
+    _refresh_validation_status(doc_name)
+    _refresh_review_flag(doc_name)
+    _assert_not_dup(doc_name, override=sbool(allow_duplicate_override))
+
+    allow_duplicate_override = sbool(allow_duplicate_override)
     readiness = get_invoice_readiness(doc_name)
     blocking_codes = {b["code"] for b in readiness["blockers"]}
     if allow_duplicate_override:
         blocking_codes.discard("duplicate_invoice")
 
     if blocking_codes:
-        reasons = ", ".join(b["label"] for b in readiness["blockers"] if b["code"] in blocking_codes)
+        reasons = ", ".join(
+            b["label"] for b in readiness["blockers"] if b["code"] in blocking_codes
+        )
         frappe.throw(_("Cannot create Purchase Invoice: {0}").format(reasons))
 
     doc = frappe.get_doc("Extracted Invoice", doc_name)
@@ -606,18 +932,13 @@ def create_purchase_invoice(doc_name, allow_duplicate_override=False):
         item_code = row.get("matched_item")
         qty = row.get("quantity") or 1
         rate = row.get("rate") or 0
-        pi_item = {
-            "item_code": item_code,
-            "qty": qty,
-            "rate": rate,
-        }
+        pi_item = {"item_code": item_code, "qty": qty, "rate": rate}
         if row.get("item_name") or row.get("description"):
             pi_item["description"] = row.get("item_name") or row.get("description")
         if row.get("uom"):
             pi_item["uom"] = row.uom
         pi.append("items", pi_item)
 
-    # Resolve Input GST accounts by company where possible (no TDS fallback)
     for tax in doc.get("taxes") or []:
         desc = (tax.get("description") or "").strip()
         rate = tax.get("rate") or 0
@@ -659,123 +980,405 @@ def create_purchase_invoice(doc_name, allow_duplicate_override=False):
 
 
 def _apply_supplier_or_record_error(doc, supplier_name):
-	meta = frappe.get_meta("Extracted Invoice")
-	supplier_name = (supplier_name or "").strip()
+    supplier_name = (supplier_name or "").strip()
 
-	resolved = None
-	if supplier_name:
-		resolved = frappe.db.get_value("Supplier", {"supplier_name": supplier_name}, "name") or (
-			supplier_name if frappe.db.exists("Supplier", supplier_name) else None
-		)
-
-	if resolved:
-		doc.supplier = resolved
-		return True
-
-	err_msg = _("Could not find Supplier: {0}").format(supplier_name or _("Unknown"))
-	existing_errors = (doc.get("validation_errors") or "").strip()
-	if err_msg not in existing_errors:
-		doc.validation_errors = f"{existing_errors}\n{err_msg}".strip() if existing_errors else err_msg
-
-	if meta.has_field("review_required"):
-		doc.review_required = 1
-
-	if meta.has_field("validation_status"):
-		valid_opts = (meta.get_field("validation_status").options or "").splitlines()
-		for candidate in ("Invalid", "Error", "Failed"):
-			if candidate in valid_opts:
-				doc.validation_status = candidate
-				break
-
-	if meta.has_field("processing_status"):
-		proc_opts = (meta.get_field("processing_status").options or "").splitlines()
-		if "Failed" in proc_opts:
-			doc.processing_status = "Failed"
-
-	return False
-@frappe.whitelist()
-def enqueue_process_pdf_upload(
-    doc_name, file_url, pdf_hash=None, auto_create_draft_pi=1, allow_duplicate_override=0
-):
-    frappe.has_permission("Invoice Upload", "write", doc_name, throw=True)
-    frappe.enqueue(
-        "ai_invoice_processor.api.invoice.run_process_pdf_upload_job",
-        queue="long",
-        timeout=1800,
-        job_id=f"process_pdf_{doc_name}",
-        deduplicate=True,  # ignores a second click while this one is still queued or running
-        enqueue_after_commit=True,
-        doc_name=doc_name,
-        file_url=file_url,
-        pdf_hash=pdf_hash,
-        auto_create_draft_pi=int(auto_create_draft_pi),
-        allow_duplicate_override=int(allow_duplicate_override),
-    )
-    return {"queued": True, "doc_name": doc_name}
-
-
-def run_process_pdf_upload_job(
-    doc_name, file_url, pdf_hash, auto_create_draft_pi, allow_duplicate_override
-):
-    user = frappe.session.user
-    try:
-        res = process_pdf_upload(
-            doc_name=doc_name,
-            upload_name=doc_name,
-            file_url=file_url,
-            pdf_hash=pdf_hash,
-            auto_create_draft_pi=auto_create_draft_pi,
-            allow_duplicate_override=allow_duplicate_override,
-        )
-        frappe.publish_realtime(
-            "ai_invoice_processed", {"doc_name": doc_name, "result": res}, user=user
-        )
-    except Exception as e:
-        frappe.log_error(title=f"AI Invoice processing failed: {doc_name}")
-        frappe.publish_realtime(
-            "ai_invoice_processed", {"doc_name": doc_name, "error": str(e)}, user=user
+    resolved = None
+    if supplier_name:
+        resolved = frappe.db.get_value(
+            "Supplier",
+            {"supplier_name": supplier_name},
+            "name"
+        ) or (
+            supplier_name if frappe.db.exists("Supplier", supplier_name) else None
         )
 
+    if resolved:
+        doc.supplier = resolved
+        return True
+
+    meta = frappe.get_meta("Extracted Invoice")
+    if meta.has_field("review_required"):
+        doc.review_required = 1
+    return False
+
+
+# ===========================================================================
+# ENQUEUE / PROCESSING
+# ===========================================================================
 
 @frappe.whitelist()
-def enqueue_process_pdf_upload(
-    doc_name, file_url, pdf_hash=None, auto_create_draft_pi=1, allow_duplicate_override=0
-):
-    frappe.has_permission("Invoice Upload", "write", doc_name, throw=True)
+def enqueue_pdf_processing(doc_name, file_url=None, override=0):
+    if not doc_name:
+        frappe.throw(_("Invoice Upload document name is required."))
+
+    doc = frappe.get_doc("Invoice Upload", doc_name)
+    doc.check_permission("write")
+    meta = frappe.get_meta("Invoice Upload")
+
+    attached_file = (
+        doc.get("pdf_attachment")
+        or doc.get("invoice_pdf")
+        or doc.get("attached_file")
+        or doc.get("pdf_file")
+        or file_url
+    )
+    if not attached_file:
+        frappe.throw(_("No PDF attachment found."))
+
+    attachment_field = next(
+        (
+            field for field in
+            ("pdf_attachment", "invoice_pdf", "attached_file", "pdf_file")
+            if meta.has_field(field)
+        ),
+        None
+    )
+    if attachment_field and not doc.get(attachment_field):
+        doc.set(attachment_field, attached_file)
+        doc.save()
+
+    doc.db_set({"processing_status": "Queued", "processing_error": ""})
+
     frappe.enqueue(
-        "ai_invoice_processor.api.invoice.run_process_pdf_upload_job",
+        "ai_invoice_processor.api.invoice.process_pdf_background",
         queue="long",
         timeout=1800,
-        job_id=f"process_pdf_{doc_name}",
-        deduplicate=True,
         enqueue_after_commit=True,
         doc_name=doc_name,
-        file_url=file_url,
-        pdf_hash=pdf_hash,
-        auto_create_draft_pi=int(auto_create_draft_pi),
-        allow_duplicate_override=int(allow_duplicate_override),
+        override=sbool(override)
     )
-    return {"queued": True, "doc_name": doc_name}
+
+    return {"status": "queued", "upload_name": doc_name}
 
 
-def run_process_pdf_upload_job(
-    doc_name, file_url, pdf_hash, auto_create_draft_pi, allow_duplicate_override
-):
-    user = frappe.session.user
+def _db_set_existing(doc_name, values):
+    meta = frappe.get_meta("Invoice Upload")
+    values = {k: v for k, v in values.items() if meta.has_field(k)}
+    if values:
+        frappe.db.set_value("Invoice Upload", doc_name, values)
+
+
+def _declared_total(upload_name):
+    if not frappe.get_meta("Invoice Upload").has_field("total_invoices"):
+        return 0
+    return frappe.utils.cint(frappe.db.get_value("Invoice Upload", upload_name, "total_invoices"))
+
+
+def _blocker_text(readiness):
+    labels = [b.get("label") for b in readiness.get("blockers", []) if b.get("label")]
+    return ", ".join(labels) or "Needs review"
+
+
+def _pack_counts(records, declared_total=0):
+    existing = (
+        frappe.get_all("Extracted Invoice", filters={"name": ["in", records]}, pluck="name")
+        if records
+        else []
+    )
+    with_pi = (
+        frappe.db.count(
+            "Extracted Invoice",
+            {"name": ["in", existing], "purchase_invoice": ["is", "set"]},
+        )
+        if existing
+        else 0
+    )
+    total = max(frappe.utils.cint(declared_total), len(existing))
+    return {
+        "records": existing,
+        "total": total,
+        "extracted": len(existing),
+        "extracted_remaining": total - len(existing),
+        "purchase_invoices": with_pi,
+        "purchase_invoices_remaining": total - with_pi,
+    }
+
+
+def _pack_message(counts, new_pi=0, pending=None, first_run=False):
+    pending = pending or []
+    total = counts["total"]
+    if total == 0:
+        return "No extracted invoices were found for this PDF."
+
+    lines = [
+        f"Extracted Invoices: {counts['extracted']} of {total}.",
+        f"Purchase Invoices: {counts['purchase_invoices']} of {total}.",
+    ]
+    if new_pi:
+        lines.append(f"{new_pi} new Purchase Invoice(s) created in this run.")
+    if pending:
+        lines.append("Invoices needing attention:")
+        lines.extend(f"- {item['invoice']}: {item['reason']}" for item in pending)
+    elif not first_run and not new_pi:
+        lines.append("This PDF was already processed. Nothing new was created.")
+    return "\n".join(lines)
+
+
+def process_pdf_background(doc_name, override=0):
     try:
-        res = process_pdf_upload(
+        _db_set_existing(doc_name, {"processing_status": "Processing", "processing_error": ""})
+        frappe.db.commit()
+
+        result = process_pdf_upload(
             doc_name=doc_name,
-            upload_name=doc_name,
-            file_url=file_url,
-            pdf_hash=pdf_hash,
-            auto_create_draft_pi=auto_create_draft_pi,
-            allow_duplicate_override=allow_duplicate_override,
+            force_reprocess=sbool(override),
         )
-        frappe.publish_realtime(
-            "ai_invoice_processed", {"doc_name": doc_name, "result": res}, user=user
+
+        if result.get("status") == "duplicate_pack":
+            source_name = result.get("existing_batch") or doc_name
+            records = result.get("records") or []
+            new_pi = 0
+            pending = []
+
+            for record_name in records:
+                if not frappe.db.exists("Extracted Invoice", record_name):
+                    continue
+                if frappe.db.get_value("Extracted Invoice", record_name, "purchase_invoice"):
+                    continue
+
+                readiness = get_invoice_readiness(record_name)
+                if not readiness.get("can_create_pi"):
+                    pending.append({"invoice": record_name, "reason": _blocker_text(readiness)})
+                    continue
+
+                try:
+                    pi_result = create_purchase_invoice(record_name, allow_duplicate_override=False) or {}
+                    if pi_result.get("purchase_invoice"):
+                        new_pi += 1
+                        frappe.db.commit()
+                    else:
+                        pending.append({"invoice": record_name, "reason": "The Purchase Invoice was not created"})
+                except Exception as exc:
+                    frappe.db.rollback()
+                    frappe.log_error(
+                        frappe.get_traceback(),
+                        f"Retry Purchase Invoice Failed - {record_name}",
+                    )
+                    pending.append({"invoice": record_name, "reason": frappe.utils.cstr(exc).split("\n")[0][:200]})
+
+            counts = _pack_counts(records, _declared_total(source_name))
+            complete = (
+                counts["total"] > 0
+                and not counts["extracted_remaining"]
+                and not counts["purchase_invoices_remaining"]
+            )
+            if counts["total"] == 0:
+                status = "Already Processed"
+            elif complete:
+                status = "Completed" if new_pi else "Already Processed"
+            else:
+                status = "Partial"
+
+            message = _pack_message(counts, new_pi, pending, first_run=False)
+            counted = {
+                "total_invoices": counts["total"],
+                "created_invoices": counts["extracted"],
+                "created_purchase_invoices": counts["purchase_invoices"],
+                "extracted_invoices_remaining": counts["extracted_remaining"],
+                "purchase_invoices_remaining": counts["purchase_invoices_remaining"],
+                "created_docs": json.dumps(counts["records"]),
+            }
+
+            if source_name == doc_name:
+                shown = status
+                _db_set_existing(
+                    doc_name,
+                    {**counted, "processing_status": shown, "processing_error": message if shown == "Partial" else ""},
+                )
+            else:
+                _db_set_existing(
+                    doc_name,
+                    {**counted, "processing_status": status, "processing_error": message if status == "Partial" else ""},
+                )
+                _db_set_existing(
+                    source_name,
+                    {
+                        **counted,
+                        "processing_status": "Completed" if complete else "Partial",
+                        "processing_error": "" if complete else message,
+                    },
+                )
+            frappe.db.commit()
+
+            return {
+                "status": status,
+                "message": message,
+                "records": counts["records"],
+                "total_invoices": counts["total"],
+                "extracted_invoices": counts["extracted"],
+                "extracted_remaining": counts["extracted_remaining"],
+                "purchase_invoices": counts["purchase_invoices"],
+                "purchase_invoices_remaining": counts["purchase_invoices_remaining"],
+                "new_extracted_invoices": 0,
+                "new_purchase_invoices": new_pi,
+                "pending": pending,
+                "existing_batch": source_name,
+            }
+
+        if result.get("status") != "processed":
+            frappe.throw(_("PDF processing failed."))
+
+        records = result.get("records") or []
+        counts = _pack_counts(records, result.get("total_invoices"))
+
+        pending = []
+        for record_name in counts["records"]:
+            if frappe.db.get_value("Extracted Invoice", record_name, "purchase_invoice"):
+                continue
+            readiness = get_invoice_readiness(record_name)
+            pending.append({
+                "invoice": record_name,
+                "reason": _blocker_text(readiness) if readiness.get("blockers") else "Purchase Invoice not created",
+            })
+
+        is_partial = bool(pending) or counts["extracted_remaining"] > 0
+        status = "Partial" if is_partial else "Completed"
+        message = _pack_message(counts, counts["purchase_invoices"], pending, first_run=True)
+
+        _db_set_existing(
+            doc_name,
+            {
+                "processing_status": status,
+                "processing_error": message if is_partial else "",
+                "total_invoices": counts["total"],
+                "created_invoices": counts["extracted"],
+                "created_purchase_invoices": counts["purchase_invoices"],
+                "extracted_invoices_remaining": counts["extracted_remaining"],
+                "purchase_invoices_remaining": counts["purchase_invoices_remaining"],
+                "created_docs": json.dumps(counts["records"]),
+            },
         )
-    except Exception as e:
-        frappe.log_error(title=f"AI Invoice processing failed: {doc_name}")
-        frappe.publish_realtime(
-            "ai_invoice_processed", {"doc_name": doc_name, "error": str(e)}, user=user
+        frappe.db.commit()
+
+        return {
+            "status": status,
+            "message": message,
+            "records": counts["records"],
+            "total_invoices": counts["total"],
+            "extracted_invoices": counts["extracted"],
+            "extracted_remaining": counts["extracted_remaining"],
+            "purchase_invoices": counts["purchase_invoices"],
+            "purchase_invoices_remaining": counts["purchase_invoices_remaining"],
+            "new_extracted_invoices": counts["extracted"],
+            "new_purchase_invoices": counts["purchase_invoices"],
+            "pending": pending,
+        }
+
+    except Exception as exc:
+        frappe.db.rollback()
+        frappe.log_error(
+            message=frappe.get_traceback(),
+            title=f"AI Invoice Background Processing Failed: {doc_name}",
         )
+        reason = (frappe.utils.cstr(exc).strip().split("\n") or [""])[0][:200] or "Unexpected error"
+        short = f"The PDF could not be processed. Reason: {reason}. Details are in the Error Log."
+        _db_set_existing(doc_name, {"processing_status": "Failed", "processing_error": short})
+        frappe.db.commit()
+        return {"status": "failed", "message": short, "error": short}
+
+
+@frappe.whitelist()
+def process_pdf_upload(doc_name, force_reprocess=False):
+    if not doc_name:
+        frappe.throw(_("Document name is required."))
+
+    force_reprocess = sbool(force_reprocess)
+    batch_doc = frappe.get_doc("Invoice Upload", doc_name)
+    batch_doc.check_permission("write")
+
+    pdf_content = _get_pdf_bytes_from_doc(batch_doc)
+    pdf_hash = compute_pdf_hash(pdf_content)
+    company = _resolve_company_for_doc(batch_doc)
+    meta = frappe.get_meta("Extracted Invoice")
+
+    if meta.has_field("upload_batch") and meta.has_field("pdf_hash"):
+        existing = frappe.get_all(
+            "Extracted Invoice",
+            filters={"upload_batch": batch_doc.name, "pdf_hash": pdf_hash},
+            pluck="name",
+        )
+        if existing and not force_reprocess:
+            return {
+                "status": "duplicate_pack",
+                "records": existing,
+                "message": _("This PDF was already processed."),
+            }
+
+    existing_batch = frappe.db.get_value(
+        "Invoice Upload",
+        {"pdf_hash": pdf_hash, "status": "Processed", "name": ["!=", batch_doc.name]},
+        "name",
+    )
+    if existing_batch and not force_reprocess:
+        batch_doc.db_set({"pdf_hash": pdf_hash, "status": "Already Processed"})
+        existing = frappe.get_all(
+            "Extracted Invoice",
+            filters={"upload_batch": existing_batch},
+            pluck="name",
+        )
+        return {
+            "status": "duplicate_pack",
+            "records": existing,
+            "message": _("This PDF was already processed."),
+        }
+
+    batch_doc.db_set({"pdf_hash": pdf_hash, "status": "Processing"})
+
+    try:
+        result = process_invoice(pdf_content, doc_name=batch_doc.name, company=company)
+        if not result.get("success"):
+            frappe.throw(result.get("message") or _("Failed to process PDF."))
+
+        invoices = result.get("invoices") or []
+        if not invoices:
+            frappe.throw(_("No invoices could be extracted."))
+
+        created_docs = []
+        for inv_result in invoices:
+            inv_doc = frappe.new_doc("Extracted Invoice")
+            if meta.has_field("company") and company:
+                inv_doc.company = company
+            if meta.has_field("upload_batch"):
+                inv_doc.upload_batch = batch_doc.name
+            if meta.has_field("batch_id"):
+                inv_doc.batch_id = batch_doc.name
+            if meta.has_field("pdf_hash"):
+                inv_doc.pdf_hash = pdf_hash
+            if meta.has_field("pdf_attachment"):
+                inv_doc.pdf_attachment = batch_doc.pdf_attachment
+
+            _populate_ai_invoice_doc(
+                inv_doc, inv_result, pdf_hash=pdf_hash, batch_id=batch_doc.name
+            )
+
+            inv_doc.insert()
+            created_docs.append(inv_doc.name)
+
+            if _should_auto_create_draft_pi(inv_doc, inv_result):
+                try:
+                    create_purchase_invoice(inv_doc.name, allow_duplicate_override=False)
+                except Exception:
+                    frappe.log_error(
+                        frappe.get_traceback(),
+                        f"Auto Draft PI Failed - {inv_doc.name}",
+                    )
+                    if meta.has_field("review_required"):
+                        inv_doc.db_set("review_required", 1)
+
+        batch_doc.db_set({
+            "pdf_hash": pdf_hash,
+            "invoice_count": len(created_docs),
+            "status": "Processed",
+        })
+
+        return {
+            "status": "processed",
+            "pdf_hash": pdf_hash,
+            "batch_id": batch_doc.name,
+            "invoice_count": len(created_docs),
+            "records": created_docs,
+        }
+
+    except Exception:
+        batch_doc.db_set("status", "Failed")
+        raise

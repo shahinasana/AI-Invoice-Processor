@@ -206,7 +206,7 @@ function render_overview_card(frm, parsed) {
 				<div style="display:flex;gap:6px;flex-wrap:wrap;">
 					${badge_html(`Processing: ${frm.doc.processing_status || "Pending"}`, proc_color)}
 					${badge_html(`Validation: ${frm.doc.validation_status || "Not Validated"}`, val_color)}
-					${badge_html(`Duplicate: ${frm.doc.duplicate_status || "Not Checked"}`, dup_color)}
+					${badge_html(`Already Processed: ${frm.doc.duplicate_status || "Not Checked"}`, dup_color)}
 				</div>
 			</div>
 			<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;font-size:12.5px;">
@@ -246,10 +246,10 @@ function collect_warnings(frm, parsed) {
 		);
 	}
 
-	if (frm.doc.duplicate_status === "Duplicate") {
-		warnings.push(__("Duplicate invoice detected. Resolve before creating a Purchase Invoice."));
+	if (frm.doc.duplicate_status === "Already Processed") {
+		warnings.push(__("Already processed invoice detected. Resolve before creating a Purchase Invoice."));
 	} else if (!frm.doc.duplicate_status || frm.doc.duplicate_status === "Not Checked") {
-		warnings.push(__("Duplicate check has not completed yet."));
+		warnings.push(__("Document check has not completed yet."));
 	}
 
 	if (frm.doc.review_required) {
@@ -274,11 +274,11 @@ function get_approval_blockers(frm) {
 	if (!frm.doc.supplier) {
 		blockers.push(__("Supplier must be selected."));
 	}
-	if (frm.doc.duplicate_status === "Duplicate") {
-		blockers.push(__("Duplicate invoice cannot proceed without resolution."));
+	if (frm.doc.duplicate_status === "Already Processed") {
+		blockers.push(__("Already Processed invoice cannot proceed without resolution."));
 	}
 	if (!frm.doc.duplicate_status || frm.doc.duplicate_status === "Not Checked") {
-		blockers.push(__("Duplicate check must finish before approval."));
+		blockers.push(__("Document check must finish before approval."));
 	}
 
 	const items = frm.doc.items || [];
@@ -402,7 +402,7 @@ function confirm_and_create_purchase_invoice(frm) {
                 method: "ai_invoice_processor.api.invoice.create_purchase_invoice",
                 args: {
                     doc_name: frm.doc.name,
-                    allow_duplicate_override: frm.doc.duplicate_status === "Duplicate" ? 1 : 0,
+                    allow_duplicate_override: frm.doc.duplicate_status === "Already Processed" ? 1 : 0,
                 },
                 freeze: true,
                 freeze_message: __("Creating Draft Purchase Invoice..."),
@@ -431,6 +431,7 @@ function fetch_batch_siblings(frm) {
 	});
 }
 
+
 function render_readiness_banner(frm) {
 	if (frm.is_new()) return;
 
@@ -451,9 +452,15 @@ function render_readiness_banner(frm) {
 				return;
 			}
 
-			const batch_link = data.upload_batch
-				? ` · ${__("Batch")}: <a href="/app/invoice-upload/${encodeURIComponent(data.upload_batch)}"><b>${frappe.utils.escape_html(data.upload_batch)}</b></a>`
-				: "";
+			const batch_link = "";
+
+			if (data.state === "ready" && data.review_required) {
+				frm.dashboard.set_headline_alert(
+					__("Invoice extracted successfully. Please review the extracted details before creating a Purchase Invoice.") + batch_link,
+					"blue"
+				);
+				return;
+			}
 
 			if (data.state === "ready") {
 				frm.dashboard.set_headline_alert(

@@ -1,50 +1,27 @@
+
 (function () {
 	const DOCTYPE = "Invoice Upload";
 	const PDF_FIELD = "pdf_attachment";
-	const METHOD = "ai_invoice_processor.api.invoice.process_pdf_upload";
-	// 0 = a person reviews every invoice before any Draft Purchase Invoice exists.
-	// Set to 1 only if you really want drafts created automatically.
-	const AUTO_CREATE_DRAFT_PI = 0;
 
-	const esc = (v) => frappe.utils.escape_html(v == null ? "" : String(v));
-	const link = (dt, name) => frappe.utils.get_form_link(dt, name, true);
-
-	function call_process(doc_name, file_url, override) {
-		return frappe.xcall(METHOD, {
-			doc_name: doc_name,
-			upload_name: doc_name,
-			file_url: file_url,
-			auto_create_draft_pi: AUTO_CREATE_DRAFT_PI,
-			allow_duplicate_override: override ? 1 : 0,
-		});
-	}
-
-	function ask_override(res) {
-		const records = (res.records || []).map((n) => link("Extracted Invoice", n)).join(", ");
-		return new Promise((resolve) => {
-			frappe.confirm(
-				`${esc(res.message || __("This PDF was already processed."))}<br><br>
-				${__("Existing Extracted Invoices")}: ${records || "-"}<br><br>
-				<b>${__("Process it again anyway?")}</b>`,
-				() => resolve(true),
-				() => resolve(false)
-			);
-		});
-	}
-
-	async function process_file(file_doc) {
+	function process_file(file_doc) {
 		const file_url = file_doc.file_url;
-		const result = { file: file_doc.file_name || file_url };
-		const busy = __("Processing {0} with AI. This can take a minute...", [result.file]);
 
-		try {
-			// 1. Create the Invoice Upload record
-			const doc = await frappe.db.insert({ doctype: DOCTYPE, [PDF_FIELD]: file_url });
-			result.upload = doc.name;
+		return (async () => {
+			const result = {
+				file: file_doc.file_name || file_url,
+			};
 
-			// 2. Attach the uploaded File to that record
-			await frappe
-				.xcall("frappe.client.set_value", {
+			try {
+				// Create Invoice Upload record
+				const doc = await frappe.db.insert({
+					doctype: DOCTYPE,
+					[PDF_FIELD]: file_url,
+				});
+
+				result.upload = doc.name;
+
+				// Attach uploaded PDF
+				await frappe.xcall("frappe.client.set_value", {
 					doctype: "File",
 					name: file_doc.name,
 					fieldname: {
@@ -52,78 +29,138 @@
 						attached_to_name: doc.name,
 						attached_to_field: PDF_FIELD,
 					},
-				})
-				.catch(() => {});
+				});
 
-			// 3. Process it right away
-			frappe.dom.freeze(busy);
-			let res = await call_process(doc.name, file_url, false);
+				// Enqueue background processing
+				const res = await frappe.xcall(
+					"ai_invoice_processor.api.invoice.enqueue_pdf_processing",
+					{
+						doc_name: doc.name,
+						file_url: file_url,
+						override: 0,
+					}
+				);
 
-			if (res && res.status === "duplicate_pack") {
-				frappe.dom.unfreeze();
-				if (!(await ask_override(res))) {
-					await frappe.xcall("frappe.client.delete", { doctype: DOCTYPE, name: doc.name }).catch(() => {});
-					result.skipped = __("Already processed in {0}", [res.existing_batch]);
-					return result;
-				}
-				frappe.dom.freeze(busy);
-				res = await call_process(doc.name, file_url, true);
+				result.status = res.status || "queued";
+
+			} catch (e) {
+				result.error =
+					e?.message ||
+					(typeof e === "string"
+						? e
+						: __("Failed to enqueue PDF processing."));
 			}
 
-			result.created = (res && res.created_docs) || [];
-			result.raw = res;
-		} catch (e) {
-			result.error = (e && e.message) || (typeof e === "string" ? e : __("Processing failed. Check the Error Log."));
-		} finally {
-			frappe.dom.unfreeze();
-		}
-		return result;
+			return result;
+		})();
 	}
 
 	function show_summary(results) {
-		const rows = results.map((r) => {
-			if (r.error) return `<li class="text-danger"><b>${esc(r.file)}</b>: ${esc(r.error)}</li>`;
-			if (r.skipped) return `<li><b>${esc(r.file)}</b>: ${esc(r.skipped)}</li>`;
-			if (!r.created.length) {
-				return `<li class="text-warning"><b>${esc(r.file)}</b>: ${__("no Extracted Invoice was created")}<pre>${esc(JSON.stringify(r.raw, null, 2))}</pre></li>`;
-			}
-			return `<li><b>${esc(r.file)}</b>: ${r.created.map((n) => link("Extracted Invoice", n)).join(", ")}</li>`;
-		});
-		frappe.msgprint({ title: __("Upload results"), message: `<ul>${rows.join("")}</ul>` });
+		const queued = results.filter(r => !r.error).length;
+		const failed = results.filter(r => r.error).length;
+
+		if (queued) {
+			frappe.show_alert({
+				message: `
+					<p>${__("PDF added to background queue.")}</p>
+					${failed ? `<p class="text-danger">${__("Some PDFs failed to upload.")}</p>` : ""}
+				`,
+				indicator: "green",
+			}, 5);
+		} else {
+			frappe.show_alert({
+				message: `<p>${__("No PDFs were added to the processing queue.")}</p>`,
+				indicator: "red",
+			}, 5);
+		}
+
+		results
+			.filter(r => !r.error && r.upload)
+			.forEach(r => watch_invoice_processing(r.upload));
 	}
+
+
+	function watch_invoice_processing(upload_name) {
+		const started = Date.now();
+		const MAX_WAIT_MS = 20 * 60 * 1000;
+	
+		const check = async () => {
+			try {
+				const r = await frappe.db.get_value(
+					"Invoice Upload",
+					upload_name,
+					"processing_status"
+				);
+	
+				const status = r.message?.processing_status;
+	
+				if (status && !["Queued", "Processing"].includes(status)) {
+					frappe.show_alert({
+						message: __("PDF processing finished"),
+					}, 10);
+	
+					if (typeof cur_list !== "undefined" &&
+						cur_list?.doctype === "Invoice Upload") {
+						cur_list.refresh();
+					}
+	
+					return;
+				}
+			} catch (e) {
+				console.error("Invoice processing status check failed:", e);
+			}
+	
+			if (Date.now() - started < MAX_WAIT_MS) {
+				setTimeout(check, 3000);
+			}
+		};
+	
+		setTimeout(check, 2000);
+	}
+	
 
 	function open_upload_dialog(listview) {
 		const uploaded = [];
-		let uploader;
 
-		const start = async () => {
-			if (!uploaded.length) return;
-			const results = [];
-			for (const f of uploaded.splice(0)) results.push(await process_file(f));
-			show_summary(results);
-			listview.refresh();
-		};
-		const start_later = frappe.utils.debounce(start, 1500);
-
-		uploader = new frappe.ui.FileUploader({
+		const uploader = new frappe.ui.FileUploader({
 			dialog_title: __("Upload Invoice PDF"),
 			allow_multiple: true,
 			disable_file_browser: true,
-			restrictions: { allowed_file_types: [".pdf"] },
+			restrictions: {
+				allowed_file_types: [".pdf"],
+			},
 			on_success(file_doc) {
 				uploaded.push(file_doc);
-				if (!uploader || !uploader.dialog) start_later();
 			},
 		});
 
-		// Start processing once the upload dialog has closed, so the loading screen is visible
-		if (uploader.dialog) uploader.dialog.$wrapper.on("hidden.bs.modal", start);
+		// Process files after upload dialog closes
+		if (uploader.dialog) {
+			uploader.dialog.$wrapper.on("hidden.bs.modal", async () => {
+				if (!uploaded.length) return;
+
+				const results = [];
+
+				for (const file of uploaded) {
+					results.push(await process_file(file));
+				}
+
+				show_summary(results);
+				listview.refresh();
+			});
+		}
 	}
 
 	function setup_button(listview) {
 		if (!frappe.model.can_create(DOCTYPE)) return;
+
 		listview.make_new_doc = () => open_upload_dialog(listview);
-		listview.page.set_primary_action(__("Upload PDF"), () => open_upload_dialog(listview), "upload");
+
+		listview.page.set_primary_action(
+			__("Upload PDF"),
+			() => open_upload_dialog(listview),
+			"upload"
+		);
 	}
 
 	frappe.listview_settings[DOCTYPE] = {

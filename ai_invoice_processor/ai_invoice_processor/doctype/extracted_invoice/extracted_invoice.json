@@ -9,26 +9,29 @@
  "engine": "InnoDB",
  "field_order": [
   "naming_series",
-  "review_section",
+  "column_break_vwih",
   "review_summary",
   "invoice_section",
   "supplier",
   "supplier_invoice_no",
-  "invoice_date",
-  "due_date",
   "currency",
-  "pdf_attachment",
   "processing_status",
   "validation_status",
   "review_required",
   "purchase_invoice",
-  "extracted_data",
   "validation_errors",
   "validation_warnings",
   "duplicate_status",
+  "upload_batch",
+  "column_break_bbbr",
+  "invoice_date",
+  "due_date",
+  "pdf_attachment",
+  "grand_total",
+  "section_break_zxas",
+  "extracted_data",
   "items",
-  "taxes",
-  "upload_batch"
+  "taxes"
  ],
  "fields": [
   {
@@ -77,6 +80,7 @@
    "default": "Pending",
    "fieldname": "processing_status",
    "fieldtype": "Select",
+   "hidden": 1,
    "in_list_view": 1,
    "label": "Processing Status",
    "options": "Pending\nProcessing\nCompleted\nFailed",
@@ -106,6 +110,7 @@
   {
    "fieldname": "extracted_data",
    "fieldtype": "Code",
+   "hidden": 1,
    "label": "Extracted Data",
    "options": "JSON",
    "read_only": 1
@@ -126,6 +131,7 @@
    "default": "Not Checked",
    "fieldname": "duplicate_status",
    "fieldtype": "Select",
+   "hidden": 1,
    "label": "Duplicate Status",
    "options": "Not Checked\nUnique\nDuplicate",
    "read_only": 1
@@ -143,11 +149,6 @@
    "options": "Extracted Invoice Tax"
   },
   {
-   "fieldname": "review_section",
-   "fieldtype": "Section Break",
-   "label": "Review Summary"
-  },
-  {
    "fieldname": "review_summary",
    "fieldtype": "HTML"
   },
@@ -162,12 +163,30 @@
    "label": "Upload Batch",
    "options": "Invoice Upload",
    "read_only": 1
+  },
+  {
+   "fieldname": "column_break_vwih",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "grand_total",
+   "fieldtype": "Currency",
+   "label": "Grand Total (from PDF)",
+   "options": "currency"
+  },
+  {
+   "fieldname": "column_break_bbbr",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "section_break_zxas",
+   "fieldtype": "Section Break"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-12-20 09:35:31.938031",
+ "modified": "2026-12-26 18:38:09.559500",
  "modified_by": "Administrator",
  "module": "AI Invoice Processor",
  "name": "Extracted Invoice",
