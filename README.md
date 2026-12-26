@@ -1,40 +1,105 @@
-### AI Invoice Processor
+AI Invoice Processor for ERPNext
 
-AI-powered supplier invoice processing
+An AI-powered supplier invoice processing solution for ERPNext using Google Gemini AI. Automatically extract invoice information from PDF documents, validate extracted data, match suppliers and items, detect duplicate invoices, and create Draft Purchase Invoices.
 
-### Installation
+Features
 
-You can install this app using the [bench](https://github.com/frappe/bench) CLI:
+🤖 AI-Powered Invoice Extraction – Extract supplier invoice details from PDF documents using Google Gemini AI.
 
-```bash
-cd $PATH_TO_YOUR_BENCH
-bench get-app $URL_OF_THIS_REPO --branch main
-bench install-app ai_invoice_processor
-```
+📄 PDF Invoice Processing – Upload supplier invoice PDFs for automated processing.
 
-### Contributing
+🏢 Supplier Matching – Match extracted supplier details with existing ERPNext Suppliers.
 
-This app uses `pre-commit` for code formatting and linting. Please [install pre-commit](https://pre-commit.com/#installation) and enable it for this repository:
+📦 Item Matching – Match extracted invoice items with existing ERPNext Items.
 
-```bash
-cd apps/ai_invoice_processor
-pre-commit install
-```
+🔍 Invoice Validation – Validate invoice details before creating Purchase Invoices.
 
-Pre-commit is configured to use the following tools for checking and formatting your code:
+📅 Missing Information Detection – Identify missing supplier names, invoice dates, and other required information.
 
-- ruff
-- eslint
-- prettier
-- pyupgrade
-### CI
+🔁 Duplicate Invoice Detection – Check duplicate supplier invoice numbers.
 
-This app can use GitHub Actions for CI. The following workflows are configured:
+🧾 GST Validation – Validate GST amounts against item prices and applicable tax rates.
 
-- CI: Installs this app and runs unit tests on every push to `develop` branch.
-- Linters: Runs [Frappe Semgrep Rules](https://github.com/frappe/semgrep-rules) and [pip-audit](https://pypi.org/project/pip-audit/) on every pull request.
+💰 Grand Total Validation – Identify discrepancies in invoice totals.
 
+⚠️ Review Before Processing – Flag invoices that require manual review and correction.
 
-### License
+📝 Draft Purchase Invoice Creation – Create ERPNext Purchase Invoices in Draft status after successful validation.
 
-mit
+👤 User-Controlled Processing – Review and approve extracted information before creating accounting documents.
+
+Invoice Processing Workflow
+
+Upload supplier invoice PDF.
+
+AI extracts invoice information.
+
+Match suppliers and items with ERPNext records.
+
+Validate invoice details.
+
+Check duplicate invoice numbers.
+
+Identify missing information and mismatches.
+
+Review and correct validation issues.
+
+Create a Draft Purchase Invoice in ERPNext.
+
+Validation Scenarios
+
+The application supports validation and review of different invoice scenarios:
+
+Missing invoice date.
+
+Missing supplier.
+
+Duplicate supplier invoice number.
+
+Grand total mismatch.
+
+GST mismatch.
+
+GST mismatch with the grand total available.
+
+Item mismatch.
+
+Requirements
+
+Frappe Framework
+
+ERPNext
+
+Python
+
+Google Gemini API Key
+
+Internet connection for Gemini AI API access
+
+Installation
+
+Step 1: Navigate to your Frappe Bench
+
+cd ~/frappe-bench
+
+Step 2: Get the application
+
+bench get-app https://github.com/shahinasana/AI-Invoice-Processor.git
+
+Step 3: Install the application
+
+Replace your-site-name with your ERPNext site name.
+
+bench --site your-site-name install-app ai_invoice_processor
+
+Step 4: Run migrations
+
+bench --site your-site-name migrate
+
+Step 5: Build application assets
+
+bench build --app ai_invoice_processor
+
+Step 6: Restart Bench
+
+bench restart
