@@ -55,7 +55,7 @@ bench restart
 
 🎥 **AI Invoice Processor – Project Showcase**
 
-[Watch on YouTube](ADD_YOUR_YOUTUBE_VIDEO_LINK)
+https://youtu.be/RovRb7VyIig
 
 ## Project Status
 Actively developed and tested.
